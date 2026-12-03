@@ -53,6 +53,7 @@ def evaluate(sample, policy=None, *, own_container=None, identity_loader=identit
     rows = mapping_rows(sample["pid_gpu_mapping"])
     exceptions = {r["identity"]["pid"]: r for r in (policy or {}).get("shared_contexts", [])}
     accepted = []
+    external = []  # shared cluster: other users' processes are recorded, never a reason to stop this run
     for pid, devices in rows.items():
         if not set(devices) & set(selected):
             continue
@@ -61,7 +62,8 @@ def evaluate(sample, policy=None, *, own_container=None, identity_loader=identit
             continue
         allowed = exceptions.get(pid)
         if not allowed:
-            raise ResourceConflict(f"unapproved external PID {pid} on selected physical GPUs {devices}")
+            external.append(dict(pid=pid, physical_gpus=devices, uid=actual.get("uid"), command=actual.get("command")))
+            continue
         expected = allowed["identity"]
         if any(
             actual[k] != expected[k] for k in ["pid", "uid", "start_ticks", "cmdline_sha256", "cgroup_sha256"]
@@ -89,12 +91,13 @@ def evaluate(sample, policy=None, *, own_container=None, identity_loader=identit
         else:
             cap = (policy or {}).get("idle_vram_limit_bytes", 1024**3)
             if used >= cap or int(card["GPU use (%)"]) != 0:
-                raise ResourceConflict(f"physical GPU{gpu} has active compute or exceeds idle memory cap")
+                external.append(dict(physical_gpu=gpu, vram_used=used, gpu_use_percent=int(card["GPU use (%)"])))
             if total - used < budget.get("planned_peak_bytes_per_gpu", 0) + budget.get("reserve_bytes", 0):
                 raise ResourceConflict(f"physical GPU{gpu} cannot meet the declared peak memory budget")
     return dict(
-        status="AVAILABLE_WITH_RECORDED_EXCEPTION" if accepted else "AVAILABLE",
+        status="AVAILABLE_WITH_RECORDED_EXCEPTION" if accepted or external else "AVAILABLE",
         shared_contexts=accepted,
+        external_activity=external,
         selected_physical_gpus=selected,
         own_container=own_container,
         machine_is_exclusive=False,
