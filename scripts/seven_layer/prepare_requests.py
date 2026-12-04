@@ -203,6 +203,16 @@ def main():
         help="add lcc/lccsmoke files to an existing request directory and extend its requests.lock.json; "
         "existing files must still match the lock and are never rewritten",
     )
+    ap.add_argument(
+        "--model",
+        type=Path,
+        help="model directory with the tokenizer (default <work>/models/DeepSeek-V4-Flash-7L)",
+    )
+    ap.add_argument(
+        "--model-lock",
+        type=Path,
+        help="checkpoint lock whose safetensors_sha256 the requests record (default <model>/checkpoint.lock.json)",
+    )
     args = ap.parse_args()
     import pyarrow.parquet as pq
     from transformers import AutoTokenizer
@@ -210,7 +220,8 @@ def main():
 
     if not args.lcc_only and not args.copy_parquet:
         ap.error("--copy-parquet is required unless --lcc-only")
-    model = args.work / "models/DeepSeek-V4-Flash-7L"
+    model = args.model or args.work / "models/DeepSeek-V4-Flash-7L"
+    model_lock = args.model_lock or model / "checkpoint.lock.json"
     tokenizer = AutoTokenizer.from_pretrained(model, local_files_only=True, trust_remote_code=False)
     builder = create_continuous_token_builder(tokenizer, hf_model_type="deepseek_v4", chat_template_kwargs={})
     out = args.out or args.work / "data/requests-N"
@@ -292,7 +303,7 @@ def main():
     ).items():
         (out / name).write_text(json.dumps(request, indent=2) + "\n")
     lock = dict(
-        model_sha256=json.loads((model / "checkpoint.lock.json").read_text())["safetensors_sha256"],
+        model_sha256=json.loads(model_lock.read_text())["safetensors_sha256"],
         tokenizer_sha256=sha(model / "tokenizer.json"),
         builder=type(builder).__module__ + "." + type(builder).__name__,
         builder_source_sha256=sha(inspect.getfile(type(builder))),
