@@ -196,6 +196,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--work", type=Path, required=True)
     ap.add_argument("--copy-parquet", type=Path)
+    # Copy-task load per update. N1-N5 use 2 prompts x 2 responses; an actor with dense DP needs a
+    # multiple of DP samples (verl dp_shard.require_even), e.g. M4H (DP8): 4 prompts x 2 responses.
+    ap.add_argument("--copy-prompts", type=int, default=2)
+    ap.add_argument("--copy-responses", type=int, default=2)
     ap.add_argument("--out", type=Path, help="request directory (default <work>/data/requests-N)")
     ap.add_argument(
         "--lcc-only",
@@ -279,7 +283,7 @@ def main():
     if len(math_prompts) != 24:
         raise ValueError("insufficient original real-data prompts within the 1024-token cap")
     for dataset, rows, n, count, cap in [
-        ("copy", copy_prompts, 2, 2, 16),
+        ("copy", copy_prompts, args.copy_prompts, args.copy_responses, 16),
         ("dapo", math_prompts, 8, 16, 7168),
     ]:
         for step in range(1, 5):
