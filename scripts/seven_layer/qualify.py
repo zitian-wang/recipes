@@ -118,6 +118,8 @@ def qualify(work, runtime_lock, resource_policy, *, q_up_trace=None, indexer_tra
     result = dict(
         status="PENDING",
         image_id=image,
+        # The host whose GPUs this receipt qualifies; a multi-node run pairs receipt k with node k by it.
+        hostname=socket.gethostname(),
         resource_policy_sha256=hashlib.sha256(resource_policy.read_bytes()).hexdigest(),
         qualified_physical_gpus=pool,
         scope="single-card HIP health and actual eight-rank RCCL only; no model/EP4 acceptance"

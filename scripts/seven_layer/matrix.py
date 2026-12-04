@@ -101,6 +101,10 @@ def m4_half_profile():
     )
 
 
+# Resource policy with no shared GPU contexts; health receipts hash this file (qualify.py).
+EXCLUSIVE_POLICY = {"shared_contexts": []}
+
+
 def multi_node_profiles():
     """Profiles that span nodes; kept out of profiles() so N1-N5 outputs and reports stay unchanged."""
     return [m4_half_profile()]
@@ -193,9 +197,15 @@ def prepare_multi_node(work):
     """Profiles, planned rank maps and CPU geometry checks of the multi-node profiles.
 
     The geometry is read from config.json in each profile's own model directory. Also writes the
-    fixed-input suite, the same token-id suite prepare() writes for N1-N5.
+    fixed-input suite, the same token-id suite prepare() writes for N1-N5, and the resource policy with
+    no shared GPU contexts that the N1-N5 prepare script writes (evidence/amd-exclusive-policy.json).
     """
     write(work / "evidence" / "fixed-input-suite.json", fixed_suite())
+    policy = work / "evidence" / "amd-exclusive-policy.json"
+    if not policy.exists():
+        write(policy, EXCLUSIVE_POLICY)
+    elif json.loads(policy.read_text()) != EXCLUSIVE_POLICY:
+        raise ValueError(f"{policy} differs from {EXCLUSIVE_POLICY}; it is never rewritten")
     for p in multi_node_profiles():
         config = Path(p["model"]["directory"]) / "config.json"
         cfg = json.loads(config.read_text())

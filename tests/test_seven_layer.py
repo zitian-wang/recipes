@@ -1611,19 +1611,28 @@ def test_node_health_receipts_qualify_each_node_for_its_share():
     execute = load_execute()
     profile = load("matrix").m4_half_profile()
     gpus = list(range(8))
-    execute.check_node_health_receipts([receipt(), receipt(image_id="img2")], ["img", "img2"], gpus, profile)
+    hosts = [dict(name="host07", hostname="a"), dict(name="host08", hostname="b")]
+    good = [receipt(hostname="a"), receipt(image_id="img2", hostname="b")]
+    execute.check_node_health_receipts(good, ["img", "img2"], gpus, profile, hosts)
     with pytest.raises(ValueError, match="one health receipt and one image per node"):
-        execute.check_node_health_receipts([receipt()], ["img"], gpus, profile)
+        execute.check_node_health_receipts(good[:1], ["img"], gpus, profile, hosts[:1])
     with pytest.raises(ValueError, match="does not qualify"):
-        execute.check_node_health_receipts([receipt(), receipt()], ["img", "img2"], gpus, profile)
+        execute.check_node_health_receipts(
+            [receipt(hostname="a"), receipt(hostname="b")], ["img", "img2"], gpus, profile, hosts
+        )
+    with pytest.raises(ValueError, match="health receipt for host07 comes from b"):
+        execute.check_node_health_receipts(good[::-1], ["img2", "img"], gpus, profile, hosts)
+    with pytest.raises(ValueError, match="comes from None"):  # receipts from before qualify.py recorded the host
+        execute.check_node_health_receipts([receipt(), receipt()], ["img", "img"], gpus, profile, hosts)
 
 
-def runtime_lock_of(image_id, recipe="r" * 40, rlk=("k" * 40, "t" * 40), arch="gfx942"):
-    """Shape of a build.py runtime lock (+ gpu_arch from the N1-N5 prepare script)."""
+def runtime_lock_of(image_id, host, recipe="r" * 40, rlk=("k" * 40, "t" * 40), arch="gfx942"):
+    """Shape of a build.py runtime lock."""
     return dict(
         image_id=image_id,
         recipe_commit=recipe,
         gpu_arch=arch,
+        hostname=host,
         sources=dict(
             base_image=dict(reference="vensenmu/rl-kernel@sha256:" + "f" * 64),
             kernel=dict(commit=rlk[0], tree=rlk[1]),
@@ -1645,22 +1654,106 @@ def test_node_images_differ_by_id_but_must_share_source_identity():
             return ""
         return image if fmt == "{{.Id}}" else label
 
-    locks = [runtime_lock_of("sha256:1"), runtime_lock_of("sha256:2")]
-    identity = execute.check_node_images(hosts, ["sha256:1", "sha256:2"], locks, inspect)
+    locks = [runtime_lock_of("sha256:1", "a"), runtime_lock_of("sha256:2", "b")]
+    images = ["sha256:1", "sha256:2"]
+    identity = execute.check_node_images(hosts, images, locks, inspect)
     assert identity["rl_kernel"] == dict(commit="k" * 40, tree="t" * 40) and identity["recipe_commit"] == "r" * 40
     assert [s[:2] for s in seen] == [("host07", "sha256:1")] * 2 + [("host08", "sha256:2")] * 2
     assert seen[1][2] == '{{index .Config.Labels "org.opencontainers.image.revision"}}'
+    other = runtime_lock_of("sha256:2", "b", rlk=("x" * 40, "t" * 40))
     with pytest.raises(ValueError, match="source identity"):
-        execute.check_node_images(
-            hosts, ["sha256:1", "sha256:2"], [locks[0], runtime_lock_of("sha256:2", rlk=("x" * 40, "t" * 40))], inspect
-        )
+        execute.check_node_images(hosts, images, [locks[0], other], inspect)
     with pytest.raises(ValueError, match="not present on host08"):
-        execute.check_node_images(hosts, ["sha256:1", "sha256:1"], [locks[0], runtime_lock_of("sha256:1")], inspect)
+        execute.check_node_images(hosts, ["sha256:1"] * 2, [locks[0], runtime_lock_of("sha256:1", "b")], inspect)
     with pytest.raises(ValueError, match="names image"):
-        execute.check_node_images(hosts, ["sha256:1", "sha256:2"], [locks[0], locks[0]], inspect)
+        execute.check_node_images(hosts, images, [locks[0], locks[0]], inspect)
+    with pytest.raises(ValueError, match="for host08 was built on a"):
+        execute.check_node_images(hosts, images, [locks[0], runtime_lock_of("sha256:2", "a")], inspect)
     present[("b", "sha256:2")] = "q" * 40
     with pytest.raises(ValueError, match="built from recipes"):
-        execute.check_node_images(hosts, ["sha256:1", "sha256:2"], locks, inspect)
+        execute.check_node_images(hosts, images, locks, inspect)
+
+
+def fake_kfd(root, versions):
+    for i, version in enumerate(versions):
+        (root / str(i)).mkdir(parents=True)
+        (root / str(i) / "properties").write_text(f"cpu_cores_count 0\ngfx_target_version {version}\n")
+    return root
+
+
+def test_build_records_arch_and_host_and_keeps_the_single_node_lock_name(monkeypatch, tmp_path):
+    import socket
+    import sys
+
+    build = load("build")
+    assert build.gpu_arch(fake_kfd(tmp_path / "kfd", [0, 90402, 90402])) == "gfx942"
+    for versions in ([0], [90402, 90500], [90400]):
+        with pytest.raises(ValueError, match="one gfx942/gfx950"):
+            build.gpu_arch(fake_kfd(tmp_path / f"kfd-{versions}", versions))
+    commit = "c" * 40
+    assert build.lock_path(tmp_path, commit) == tmp_path / "runtime/runtime-cccccccccccc.lock.json"
+    assert build.lock_path(tmp_path, commit, "host07") == tmp_path / "runtime/runtime-cccccccccccc-host07.lock.json"
+    calls = []
+
+    def output(argv):
+        calls.append(argv)
+        return {"status": "", "rev-parse": commit, "inspect": "sha256:img"}[
+            next(k for k in ("status", "rev-parse", "inspect") if k in argv)
+        ]
+
+    monkeypatch.setattr(build, "output", output)
+    monkeypatch.setattr(build.subprocess, "run", lambda argv, **kw: calls.append(argv))
+    monkeypatch.setattr(build, "gpu_arch", lambda: "gfx942")
+    sources = build.BOOK / "sources.m4h.lock.json"
+    docker = "sudo -n DOCKER_CONFIG=/tmp/empty /usr/bin/docker"
+    argv = ["build.py", "--work", str(tmp_path), "--sources", str(sources), "--node", "host07", "--docker", docker]
+    monkeypatch.setattr(sys, "argv", argv)
+    build.main()
+    lock = json.loads((tmp_path / "runtime/runtime-cccccccccccc-host07.lock.json").read_text())
+    assert lock["gpu_arch"] == "gfx942" and lock["hostname"] == socket.gethostname()
+    assert lock["image_id"] == "sha256:img" and lock["sources"] == json.loads(sources.read_text())
+    assert lock["sources_file"] == "models/deepseek-v4/rocm/seven-layer/sources.m4h.lock.json"
+    built = calls[2]
+    assert built[:5] == ["sudo", "-n", "DOCKER_CONFIG=/tmp/empty", "/usr/bin/docker", "build"]
+    assert "RLK_SHA=7c30733303b40d838c562e02f1f6fa548f0c86ae" in built
+    assert "VERL_TREE=c7e20d68a3620bc0e56033c4df223fabd47bed3e" in built
+    assert calls[3][:5] == ["sudo", "-n", "DOCKER_CONFIG=/tmp/empty", "/usr/bin/docker", "image"]
+    with pytest.raises(FileExistsError):
+        build.main()
+    monkeypatch.setattr(sys, "argv", ["build.py", "--work", str(tmp_path), "--sources", str(tmp_path / "x.json")])
+    with pytest.raises(ValueError):
+        build.main()
+
+
+def test_qualify_receipt_records_its_host(monkeypatch, tmp_path):
+    import socket
+
+    load_execute()
+    qualify = load("qualify")
+    monkeypatch.setattr(qualify, "allocation", lambda gpus: [dict(physical_gpu=g, pci_bus_id=f"p{g}") for g in gpus])
+    monkeypatch.setattr(qualify, "phase", lambda *a, **kw: dict(status="PASS"))
+    lock, policy = tmp_path / "lock.json", tmp_path / "policy.json"
+    dump(lock, dict(image_id="img"))
+    dump(policy, {})
+    (tmp_path / "evidence").mkdir()
+    result = json.loads(qualify.qualify(tmp_path, lock, policy).read_text())
+    assert result["hostname"] == socket.gethostname()
+
+
+def test_prepare_multi_node_writes_the_exclusive_policy_once(monkeypatch, tmp_path):
+    matrix = load("matrix")
+    model = tmp_path / "model"
+    dump(model / "config.json", m4_config())
+    profile = dict(matrix.m4_half_profile(), model=dict(directory=str(model), lock="x", mtp=False))
+    monkeypatch.setattr(matrix, "multi_node_profiles", lambda: [profile])
+    work = tmp_path / "work"
+    matrix.prepare_multi_node(work)
+    path = work / "evidence/amd-exclusive-policy.json"
+    assert json.loads(path.read_text()) == {"shared_contexts": []}
+    matrix.prepare_multi_node(work)  # an equal policy is kept
+    dump(path, {"shared_contexts": [{"pid": 1}]})
+    with pytest.raises(ValueError, match="never rewritten"):
+        matrix.prepare_multi_node(work)
 
 
 def test_each_node_runs_its_own_image_and_verifiers_use_this_hosts(tmp_path):
@@ -1736,54 +1829,3 @@ def test_cli_takes_one_image_lock_and_receipt_per_node(monkeypatch, tmp_path):
     monkeypatch.setattr("sys.argv", base + two)
     with pytest.raises(SystemExit):
         execute.main()
-
-
-def fake_kfd(root, versions):
-    for i, version in enumerate(versions):
-        (root / str(i)).mkdir(parents=True)
-        (root / str(i) / "properties").write_text(f"cpu_cores_count 0\ngfx_target_version {version}\n")
-    return root
-
-
-def test_build_records_arch_and_host_and_keeps_the_single_node_lock_name(monkeypatch, tmp_path):
-    import socket
-    import sys
-
-    build = load("build")
-    assert build.gpu_arch(fake_kfd(tmp_path / "kfd", [0, 90402, 90402])) == "gfx942"
-    for versions in ([0], [90402, 90500], [90400]):
-        with pytest.raises(ValueError, match="one gfx942/gfx950"):
-            build.gpu_arch(fake_kfd(tmp_path / f"kfd-{versions}", versions))
-    commit = "c" * 40
-    assert build.lock_path(tmp_path, commit) == tmp_path / "runtime/runtime-cccccccccccc.lock.json"
-    assert build.lock_path(tmp_path, commit, "host07") == tmp_path / "runtime/runtime-cccccccccccc-host07.lock.json"
-    calls = []
-
-    def output(argv):
-        calls.append(argv)
-        return {"status": "", "rev-parse": commit, "inspect": "sha256:img"}[
-            next(k for k in ("status", "rev-parse", "inspect") if k in argv)
-        ]
-
-    monkeypatch.setattr(build, "output", output)
-    monkeypatch.setattr(build.subprocess, "run", lambda argv, **kw: calls.append(argv))
-    monkeypatch.setattr(build, "gpu_arch", lambda: "gfx942")
-    sources = build.BOOK / "sources.m4h.lock.json"
-    docker = "sudo -n DOCKER_CONFIG=/tmp/empty /usr/bin/docker"
-    argv = ["build.py", "--work", str(tmp_path), "--sources", str(sources), "--node", "host07", "--docker", docker]
-    monkeypatch.setattr(sys, "argv", argv)
-    build.main()
-    lock = json.loads((tmp_path / "runtime/runtime-cccccccccccc-host07.lock.json").read_text())
-    assert lock["gpu_arch"] == "gfx942" and lock["hostname"] == socket.gethostname()
-    assert lock["image_id"] == "sha256:img" and lock["sources"] == json.loads(sources.read_text())
-    assert lock["sources_file"] == "models/deepseek-v4/rocm/seven-layer/sources.m4h.lock.json"
-    built = calls[2]
-    assert built[:5] == ["sudo", "-n", "DOCKER_CONFIG=/tmp/empty", "/usr/bin/docker", "build"]
-    assert "RLK_SHA=7c30733303b40d838c562e02f1f6fa548f0c86ae" in built
-    assert "VERL_TREE=c7e20d68a3620bc0e56033c4df223fabd47bed3e" in built
-    assert calls[3][:5] == ["sudo", "-n", "DOCKER_CONFIG=/tmp/empty", "/usr/bin/docker", "image"]
-    with pytest.raises(FileExistsError):
-        build.main()
-    monkeypatch.setattr(sys, "argv", ["build.py", "--work", str(tmp_path), "--sources", str(tmp_path / "x.json")])
-    with pytest.raises(ValueError):
-        build.main()

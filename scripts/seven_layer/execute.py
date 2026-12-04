@@ -1304,16 +1304,18 @@ def check_health_receipt(health, image, gpus, profiles_to_run):
         )
 
 
-def check_node_health_receipts(receipts, images, gpus, profile):
+def check_node_health_receipts(receipts, images, gpus, profile, hosts):
     """One receipt per node, each qualifying that node's GPUs and image for the profile's per-node share.
 
-    These receipts qualify each node's own GPUs and intra-node RCCL only; nothing here qualifies
-    communication across nodes.
+    Receipt k must name node k's host (qualify.py records `hostname`). These receipts qualify each
+    node's own GPUs and intra-node RCCL only; nothing here qualifies communication across nodes.
     """
-    if len(receipts) != node_count(profile) or len(images) != node_count(profile):
+    if not len(receipts) == len(images) == len(hosts) == node_count(profile):
         raise ValueError(f"{profile['id']} needs one health receipt and one image per node, in node order")
     share = dict(profile, peak_physical_gpus=-(-profile["peak_physical_gpus"] // node_count(profile)))
-    for health, image in zip(receipts, images):
+    for health, image, host in zip(receipts, images, hosts):
+        if health.get("hostname") != host["hostname"]:
+            raise ValueError(f"health receipt for {host['name']} comes from {health.get('hostname')}")
         check_health_receipt(health, image, gpus, [share])
 
 
@@ -1350,6 +1352,8 @@ def check_node_images(hosts, images, runtimes, inspect):
     for host, image, runtime in zip(hosts, images, runtimes):
         if runtime["image_id"] != image:
             raise ValueError(f"runtime lock of {host['name']} names image {runtime['image_id']}, not {image}")
+        if runtime.get("hostname") != host["hostname"]:  # build.py records the build host
+            raise ValueError(f"runtime lock for {host['name']} was built on {runtime.get('hostname')}")
         if inspect(host, image, "{{.Id}}") != image:
             raise ValueError(f"image {image} is not present on {host['name']}")
         label = inspect(host, image, '{{index .Config.Labels "' + REVISION_LABEL + '"}}')
@@ -1428,7 +1432,7 @@ def run(
             raise ValueError("single-GPU health and eight-GPU communication receipt required")
         if multi:
             receipts = [json.loads(Path(path).read_text()) for path in health_receipt]
-            check_node_health_receipts(receipts, images, gpus, multi[0])
+            check_node_health_receipts(receipts, images, gpus, multi[0], hosts)
         else:
             receipts = [json.loads(health_receipt.read_text())]
             check_health_receipt(receipts[0], image, gpus, primary)
