@@ -55,9 +55,165 @@ def profiles():
     ]
 
 
+# The original 43-layer release, read in place (46 shards + model.safetensors.index.json).
+ORIGINAL_MODEL_DIR = "/models/DeepSeek-V4-Flash"
+# Written by lock_checkpoint.py under the work dir; the model directory itself is read-only.
+ORIGINAL_MODEL_LOCK = "models/DeepSeek-V4-Flash-original/checkpoint.lock.json"
+
+
+def m4_half_profile():
+    """Two-node half of M4-1 (models/deepseek-v4/rocm/full-43l-no-dp/topology-matrix/configs/m4-1.json).
+
+    Kept from M4-1: actor TP1/EP8/ETP1/CP1, dense DP8, expert DP1 (actor lines 34-41), rollout TP8/PP1/EP1
+    (rollout lines 241-246), one TP8 engine per node, phase reuse (strategy line 27), 3 updates, 8 prompts x
+    16 responses, caps 1024/7168 (grpo lines 444-451), no MTP (model line 17). Halved: 2 nodes instead of 4,
+    actor PP2 instead of PP4, 2 rollout instances instead of 4. PP is outermost, so node k holds stage k.
+    """
+    pp, ep, dense_dp, rollout_tp, instances = 2, 8, 8, 8, 2
+    layers = list(range(43))
+    world = pp * dense_dp
+    return dict(
+        id="M4H",
+        status="experimental",
+        nodes=2,
+        gpus_per_node=8,
+        model=dict(directory=ORIGINAL_MODEL_DIR, lock=ORIGINAL_MODEL_LOCK, mtp=False),
+        original_layers=layers,
+        physical_gpu_selection="all 8 GPUs of each node; node k holds actor stage k and rollout engine k",
+        actor=dict(
+            pp=pp,
+            tp=1,
+            ep=ep,
+            etp=1,
+            dp=dense_dp,
+            expert_dp=world // (pp * ep),
+            cp=1,
+            gpus=world,
+            sequence_parallel=False,
+        ),
+        rollout=dict(pp=1, tp=rollout_tp, ep=1, dp=1, cp=1, gpus=rollout_tp, instances=instances),
+        phase_reuse=True,
+        peak_physical_gpus=max(world, rollout_tp * instances),
+        actor_pp_layers=[layers[:22], layers[22:]],
+        update_limit=3,
+        target_load=dict(prompts=8, responses_per_prompt=16, prompt_cap=1024, response_cap=7168),
+        acceptance="Full fixed-weight bit parity on every engine, then 3 effective GRPO updates with post-v3 validation",
+    )
+
+
+def multi_node_profiles():
+    """Profiles that span nodes; kept out of profiles() so N1-N5 outputs and reports stay unchanged."""
+    return [m4_half_profile()]
+
+
+def all_profiles():
+    return profiles() + multi_node_profiles()
+
+
 def write(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, indent=2) + "\n")
+
+
+def geometry(p, cfg, tensor_parallel=None):
+    """TP-sharded model dimensions; raises when the actor TP (or every given TP), EP or ETP does not divide them."""
+    tp, etp, ep = (p["actor"][k] for k in ("tp", "etp", "ep"))
+    dimensions = dict(
+        hidden=cfg["hidden_size"],
+        attention_heads=cfg["num_attention_heads"],
+        index_heads=cfg["index_n_heads"],
+        output_groups=cfg["o_groups"],
+        vocab=cfg["vocab_size"],
+    )
+    if (
+        any(v % size for v in dimensions.values() for size in (tensor_parallel or [tp]))
+        or cfg["n_routed_experts"] % ep
+        or cfg["moe_intermediate_size"] % etp
+    ):
+        raise ValueError("nondivisible model geometry for " + p["id"])
+    return dimensions
+
+
+def check_layers(p, cfg):
+    """The model config, the profile's original layers and its contiguous PP stages must agree."""
+    layers = p["original_layers"]
+    if cfg["num_hidden_layers"] != len(layers) or layers != list(range(len(layers))):
+        raise ValueError(f"{p['id']}: config has {cfg['num_hidden_layers']} layers, profile {len(layers)}")
+    stages = p["actor_pp_layers"]
+    if len(stages) != p["actor"]["pp"] or [x for s in stages for x in s] != layers:
+        raise ValueError(f"{p['id']}: actor_pp_layers is not a contiguous split of the original layers")
+
+
+def planned_ranks(p):
+    """Planned (not observed) rank rows of a multi-node profile; node-major, PP outermost."""
+    per_node, planned = p["gpus_per_node"], []
+    actor = p["actor"]
+    for rank in range(actor["gpus"]):
+        pp, dp = divmod(rank, actor["dp"])
+        experts = 256 // actor["ep"]
+        ep = dp if actor["ep"] > 1 else 0
+        planned.append(
+            dict(
+                group=p["id"],
+                role="actor",
+                kind="PLANNED_NOT_OBSERVED",
+                node=rank // per_node,
+                physical_gpu=rank % per_node,
+                world_rank=rank,
+                pp_rank=pp,
+                tp_rank=0,
+                ep_rank=ep,
+                layers=p["actor_pp_layers"][pp],
+                experts=list(range(ep * experts, (ep + 1) * experts)),
+            )
+        )
+    tp = p["rollout"]["tp"]
+    for engine in range(p["rollout"]["instances"]):
+        for rank in range(tp):
+            slot = engine * tp + rank
+            planned.append(
+                dict(
+                    group=p["id"],
+                    role="rollout",
+                    kind="PLANNED_NOT_OBSERVED",
+                    engine_index=engine,
+                    node=slot // per_node,
+                    physical_gpu=slot % per_node,
+                    world_rank=rank,
+                    pp_rank=0,
+                    tp_rank=rank,
+                    ep_rank=0,
+                    layers=p["original_layers"],
+                )
+            )
+    return planned
+
+
+def prepare_multi_node(work):
+    """Profiles, planned rank maps and CPU geometry checks of the multi-node profiles.
+
+    The geometry is read from config.json in each profile's own model directory.
+    """
+    for p in multi_node_profiles():
+        config = Path(p["model"]["directory"]) / "config.json"
+        cfg = json.loads(config.read_text())
+        check_layers(p, cfg)
+        dimensions = geometry(p, cfg, tensor_parallel=[p["actor"]["tp"], p["rollout"]["tp"]])
+        write(work / "profiles" / (p["id"] + ".json"), p)
+        write(work / "evidence" / f"planned-rank-map-{p['id']}.json", planned_ranks(p))
+        write(
+            work / "evidence" / f"topology-preflight-{p['id']}.json",
+            dict(
+                group=p["id"],
+                model_config=str(config),
+                ordinary_dp=p["actor"]["dp"],
+                expert_dp=p["actor"]["expert_dp"],
+                dimensions=dimensions,
+                divisibility="CPU_CHECKED for actor TP, rollout TP, EP and ETP",
+                layers="CPU_CHECKED: config num_hidden_layers equals original_layers; PP stages are contiguous",
+                status="PENDING_GPU_QUALIFICATION",
+            ),
+        )
 
 
 def prepare(work):
@@ -136,20 +292,7 @@ def prepare(work):
     cfg = json.loads((work / "models/DeepSeek-V4-Flash-7L/config.json").read_text())
     checks = []
     for p in profiles():
-        tp, etp, ep = (p["actor"][k] for k in ("tp", "etp", "ep"))
-        dimensions = dict(
-            hidden=cfg["hidden_size"],
-            attention_heads=cfg["num_attention_heads"],
-            index_heads=cfg["index_n_heads"],
-            output_groups=cfg["o_groups"],
-            vocab=cfg["vocab_size"],
-        )
-        if (
-            any(v % tp for v in dimensions.values())
-            or cfg["n_routed_experts"] % ep
-            or cfg["moe_intermediate_size"] % etp
-        ):
-            raise ValueError("nondivisible model geometry for " + p["id"])
+        dimensions = geometry(p, cfg)
         checks.append(
             dict(
                 group=p["id"],
@@ -174,10 +317,10 @@ def prepare(work):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("action", choices=["prepare"])
+    ap.add_argument("action", choices=["prepare", "prepare-multi-node"])
     ap.add_argument("--work", type=Path, required=True)
     args = ap.parse_args()
-    prepare(args.work.resolve())
+    (prepare if args.action == "prepare" else prepare_multi_node)(args.work.resolve())
 
 
 if __name__ == "__main__":

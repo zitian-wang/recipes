@@ -1124,3 +1124,89 @@ def test_single_node_commands_are_unchanged(monkeypatch, tmp_path):
     # sha256 of the same commands built by recipes main 304201d (before multi-node support).
     digest = hashlib.sha256(json.dumps(commands).encode()).hexdigest()
     assert digest == "a0afaa82d317d99be15f4921514f3207b3a7d32f245b81cebe7f7aa43d1125ab"
+
+
+# ---- two-node M4 half-scale profile (M4H) ----
+
+M4_CONFIG = Path(__file__).resolve().parents[1] / (
+    "models/deepseek-v4/rocm/full-43l-no-dp/topology-matrix/configs/m4-1.json"
+)
+
+
+def test_m4_half_profile_halves_m4_1_and_stays_out_of_n1_n5():
+    matrix = load("matrix")
+    assert [p["id"] for p in matrix.profiles()] == ["N1", "N2", "N3", "N4", "N5"]
+    [p] = matrix.multi_node_profiles()
+    m4 = json.loads(M4_CONFIG.read_text())
+    assert p["id"] == "M4H" and p["nodes"] == 2 and p["gpus_per_node"] == 8
+    assert p["model"]["directory"] == "/models/DeepSeek-V4-Flash" and p["model"]["mtp"] is False
+    assert p["original_layers"] == list(range(m4["model"]["original_layers"]))
+    assert p["actor_pp_layers"] == [list(range(22)), list(range(22, 43))]
+    a = p["actor"]
+    assert (a["tp"], a["ep"], a["etp"], a["cp"], a["dp"], a["expert_dp"]) == tuple(
+        m4["actor"][k] for k in ("tp", "ep", "etp", "cp", "dense_dp", "expert_dp")
+    )
+    assert (a["pp"], a["gpus"]) == (2, 16)
+    r = p["rollout"]
+    assert (r["tp"], r["pp"], r["ep"], r["gpus"], r["instances"]) == (8, 1, 1, 8, 2)
+    assert p["phase_reuse"] is m4["strategy"]["actor_rollout_phase_reuse"]
+    assert p["update_limit"] == m4["grpo"]["effective_updates"]
+    assert p["target_load"] == dict(
+        prompts=m4["grpo"]["train_batch_prompts"],
+        responses_per_prompt=m4["grpo"]["responses_per_prompt"],
+        prompt_cap=m4["grpo"]["prompt_cap"],
+        response_cap=m4["grpo"]["response_cap"],
+    )
+    assert p["peak_physical_gpus"] == 16
+
+
+def m4_config(layers=43):
+    return dict(
+        num_hidden_layers=layers,
+        hidden_size=4096,
+        num_attention_heads=64,
+        index_n_heads=64,
+        o_groups=8,
+        vocab_size=129280,
+        n_routed_experts=256,
+        moe_intermediate_size=2048,
+    )
+
+
+def test_prepare_multi_node_reads_the_profile_model_config(monkeypatch, tmp_path):
+    matrix = load("matrix")
+    model = tmp_path / "model"
+    dump(model / "config.json", m4_config())
+    profile = dict(matrix.m4_half_profile(), model=dict(directory=str(model), lock="x", mtp=False))
+    monkeypatch.setattr(matrix, "multi_node_profiles", lambda: [profile])
+    work = tmp_path / "work"
+    matrix.prepare_multi_node(work)
+    assert json.loads((work / "profiles/M4H.json").read_text()) == profile
+    planned = json.loads((work / "evidence/planned-rank-map-M4H.json").read_text())
+    actor = [r for r in planned if r["role"] == "actor"]
+    assert [(r["node"], r["physical_gpu"], r["pp_rank"]) for r in actor] == [
+        (rank // 8, rank % 8, rank // 8) for rank in range(16)
+    ]
+    assert [r["experts"][0] for r in actor[:8]] == [32 * e for e in range(8)]
+    rollout = [r for r in planned if r["role"] == "rollout"]
+    assert [(r["engine_index"], r["node"], r["physical_gpu"]) for r in rollout] == [
+        (slot // 8, slot // 8, slot % 8) for slot in range(16)
+    ]
+    assert not (work / "evidence/planned-rank-map-N.json").exists()
+    dump(model / "config.json", m4_config(layers=7))
+    with pytest.raises(ValueError, match="layers"):
+        matrix.prepare_multi_node(work)
+    dump(model / "config.json", dict(m4_config(), vocab_size=129281))
+    with pytest.raises(ValueError, match="nondivisible"):
+        matrix.prepare_multi_node(work)
+
+
+def test_m4_half_geometry_holds_for_the_mounted_original_config():
+    matrix = load("matrix")
+    p = matrix.m4_half_profile()
+    config = Path(p["model"]["directory"]) / "config.json"
+    if not config.is_file():
+        pytest.skip("original checkpoint is not mounted here")
+    cfg = json.loads(config.read_text())
+    matrix.check_layers(p, cfg)
+    matrix.geometry(p, cfg, tensor_parallel=[1, 8])
