@@ -98,6 +98,11 @@ def m4_half_profile():
         update_limit=3,
         target_load=dict(prompts=8, responses_per_prompt=16, prompt_cap=1024, response_cap=7168),
         acceptance="Full fixed-weight bit parity on every engine, then 3 effective GRPO updates with post-v3 validation",
+        # The copy task cannot train the full model:
+        # every copy sample scores 1.0, so every GRPO advantage is 0 and the update guard refuses.
+        # The 43-layer acceptance load is DAPO (full-43l-no-dp README "3 effective updates" on DAPO);
+        # it starts from the original policy, as after copy training.
+        copy_training=False,
     )
 
 

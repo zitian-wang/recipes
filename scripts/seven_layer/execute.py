@@ -1566,6 +1566,10 @@ def run(
                 if target_only:
                     # Copy-task correctness is taken from the referenced run (see correctness_from).
                     summary[name].update(status="TARGET_PENDING")
+                elif not profile.get("copy_training", True):
+                    # The profile states why copy training cannot run (matrix.py); the target load is the
+                    # three-update acceptance, from the same original policy.
+                    summary[name].update(status="TARGET_PENDING", copy_training="NOT_APPLICABLE")
                 else:
                     correct = training(work, run_root, rows, image, profile, policy0, "copy")
                     summary[name].update(status="CORRECTNESS_PASS", updates=correct["completed_updates"])
@@ -1589,7 +1593,9 @@ def run(
         # Real-data load is its own fresh three-update trajectory and cannot replace correctness.
         for profile in primary:
             name = profile["id"]
-            if summary[name]["status"] != ("TARGET_PENDING" if target_only else "CORRECTNESS_PASS"):
+            copy_skipped = summary[name].get("copy_training") == "NOT_APPLICABLE"
+            expected = "TARGET_PENDING" if target_only or copy_skipped else "CORRECTNESS_PASS"
+            if summary[name]["status"] != expected:
                 continue
             try:
                 resume = {}
@@ -1614,13 +1620,13 @@ def run(
                 )
                 if resume:
                     summary[name]["resume"]["links"] = target["resume_links"]
-                if target_only:
+                if target_only or copy_skipped:
                     summary[name]["status"] = "TARGET_ONLY_PASS"
             except ResourceConflict:
                 raise
             except Exception as e:
                 summary[name].update(target_load="FAIL", target_error=str(e), target_dataset=target_dataset)
-                if target_only:
+                if target_only or copy_skipped:
                     summary[name]["status"] = "FAIL"
             write(run_root / "summary.json", summary)
             summarize(run_root)
