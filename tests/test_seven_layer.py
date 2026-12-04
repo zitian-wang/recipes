@@ -1736,3 +1736,54 @@ def test_cli_takes_one_image_lock_and_receipt_per_node(monkeypatch, tmp_path):
     monkeypatch.setattr("sys.argv", base + two)
     with pytest.raises(SystemExit):
         execute.main()
+
+
+def fake_kfd(root, versions):
+    for i, version in enumerate(versions):
+        (root / str(i)).mkdir(parents=True)
+        (root / str(i) / "properties").write_text(f"cpu_cores_count 0\ngfx_target_version {version}\n")
+    return root
+
+
+def test_build_records_arch_and_host_and_keeps_the_single_node_lock_name(monkeypatch, tmp_path):
+    import socket
+    import sys
+
+    build = load("build")
+    assert build.gpu_arch(fake_kfd(tmp_path / "kfd", [0, 90402, 90402])) == "gfx942"
+    for versions in ([0], [90402, 90500], [90400]):
+        with pytest.raises(ValueError, match="one gfx942/gfx950"):
+            build.gpu_arch(fake_kfd(tmp_path / f"kfd-{versions}", versions))
+    commit = "c" * 40
+    assert build.lock_path(tmp_path, commit) == tmp_path / "runtime/runtime-cccccccccccc.lock.json"
+    assert build.lock_path(tmp_path, commit, "host07") == tmp_path / "runtime/runtime-cccccccccccc-host07.lock.json"
+    calls = []
+
+    def output(argv):
+        calls.append(argv)
+        return {"status": "", "rev-parse": commit, "inspect": "sha256:img"}[
+            next(k for k in ("status", "rev-parse", "inspect") if k in argv)
+        ]
+
+    monkeypatch.setattr(build, "output", output)
+    monkeypatch.setattr(build.subprocess, "run", lambda argv, **kw: calls.append(argv))
+    monkeypatch.setattr(build, "gpu_arch", lambda: "gfx942")
+    sources = build.BOOK / "sources.m4h.lock.json"
+    docker = "sudo -n DOCKER_CONFIG=/tmp/empty /usr/bin/docker"
+    argv = ["build.py", "--work", str(tmp_path), "--sources", str(sources), "--node", "host07", "--docker", docker]
+    monkeypatch.setattr(sys, "argv", argv)
+    build.main()
+    lock = json.loads((tmp_path / "runtime/runtime-cccccccccccc-host07.lock.json").read_text())
+    assert lock["gpu_arch"] == "gfx942" and lock["hostname"] == socket.gethostname()
+    assert lock["image_id"] == "sha256:img" and lock["sources"] == json.loads(sources.read_text())
+    assert lock["sources_file"] == "models/deepseek-v4/rocm/seven-layer/sources.m4h.lock.json"
+    built = calls[2]
+    assert built[:5] == ["sudo", "-n", "DOCKER_CONFIG=/tmp/empty", "/usr/bin/docker", "build"]
+    assert "RLK_SHA=7c30733303b40d838c562e02f1f6fa548f0c86ae" in built
+    assert "VERL_TREE=c7e20d68a3620bc0e56033c4df223fabd47bed3e" in built
+    assert calls[3][:5] == ["sudo", "-n", "DOCKER_CONFIG=/tmp/empty", "/usr/bin/docker", "image"]
+    with pytest.raises(FileExistsError):
+        build.main()
+    monkeypatch.setattr(sys, "argv", ["build.py", "--work", str(tmp_path), "--sources", str(tmp_path / "x.json")])
+    with pytest.raises(ValueError):
+        build.main()
