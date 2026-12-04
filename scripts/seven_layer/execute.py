@@ -3,21 +3,27 @@
 
 N5 (EP4, experimental) is opt-in, runs after N1-N4 and never blocks them. Every actual phase
 runs committed image code; one phase exits before another uses physical GPUs.
+
+A multi-node profile (matrix.multi_node_profiles(), e.g. M4H) runs alone, driven from its first node:
+one actor container per node joined by a static torch.distributed rendezvous, one rollout container per
+engine on its own node at the same time, and the engines' generations merged for the later phases.
 """
 
 import argparse
 import contextlib
 import datetime
 import fcntl
+import hashlib
 import json
 import os
+import shlex
 import socket
 import subprocess
 import time
 from pathlib import Path
 from uuid import uuid4
 
-from matrix import profiles
+from matrix import all_profiles, profiles
 from matrix_report import summarize
 from resource_policy import ResourceConflict, evaluate
 from watch import snapshot
@@ -42,12 +48,146 @@ def resource_policy(root):
     return json.loads(path.read_text()) if path.exists() else None
 
 
-def observe(root, gpus, *, own_container=None):
+# ---- nodes: profiles with `nodes` > 1 place containers on several hosts ----
+#
+# Single-node profiles (no `nodes` key) keep node=None everywhere: plain local `docker`, local
+# observation, unchanged commands. A multi-node run is driven from its first node; every other
+# node is reached as `ssh <alias> sudo -n docker ...` (ssh options as run.py remote()), and its
+# GPU observation and allocation run there by importing this file from the same shared path.
+
+# Cross-node NCCL/Gloo interface and the source of node IPs, as the two-node docker start script
+# sets them (IFNAME=eth0; NODE_IP from `ip -4 -o addr show`; NCCL_/GLOO_SOCKET_IFNAME=$IFNAME).
+NODE_INTERFACE = "eth0"
+SSH_OPTIONS = ("-o", "BatchMode=yes", "-o", "ConnectTimeout=20")
+REMOTE_ENTRY = "import sys; sys.path.insert(0, sys.argv[1]); import execute; execute.node_entry(sys.argv[2], sys.argv[3])"
+HERE = Path(__file__).resolve().parent
+
+
+def node_count(profile):
+    return profile.get("nodes", 1)
+
+
+def engine_count(profile):
+    return profile["rollout"].get("instances", 1)
+
+
+def node_of(row):
+    """Where a multi-node allocation row lives; None for single-node rows (local, unchanged)."""
+    if "node" not in row:
+        return None
+    return dict(
+        name=row["node_alias"], hostname=row["node"], ip=row["node_ip"], local=row["node"] == socket.gethostname()
+    )
+
+
+def docker(node, *args):
+    """A docker command on `node`: local `docker` for None or the executor's own node, else over ssh."""
+    if node is None or node["local"]:
+        return ["docker", *args]
+    return ["ssh", *SSH_OPTIONS, "--", node["name"], shlex.join(["sudo", "-n", "docker", *args])]
+
+
+def node_python(node_name, action, payload):
+    """ssh command that runs node_entry(action, payload) on another node."""
+    argv = ["python3", "-c", REMOTE_ENTRY, str(HERE), action, json.dumps(payload)]
+    return ["ssh", *SSH_OPTIONS, "--", node_name, shlex.join(argv)]
+
+
+def interface_ipv4(text):
+    """IPv4 address from `ip -4 -o addr show <interface>` output (fields: index, name, inet, addr/prefix)."""
+    addresses = [line.split()[3].split("/")[0] for line in text.splitlines() if " inet " in line]
+    if len(addresses) != 1:
+        raise RuntimeError(f"expected one IPv4 address on {NODE_INTERFACE}, found {addresses}")
+    return addresses[0]
+
+
+def identify_here(interface=NODE_INTERFACE):
+    shown = subprocess.check_output(["ip", "-4", "-o", "addr", "show", interface], text=True)
+    return dict(hostname=socket.gethostname(), ip=interface_ipv4(shown))
+
+
+def allocate_here(gpus):
+    """allocation() rows of this node plus the group ids docker needs for its devices."""
+    rows = allocation(gpus)
+    kfd_gid = os.stat("/dev/kfd").st_gid
+    for row in rows:
+        row.update(kfd_gid=kfd_gid, render_gid=os.stat(row["render_node"]).st_gid)
+    return rows
+
+
+def observe_here(gpus, policy, own_container=None):
+    sample = snapshot(gpus)
+    return sample, evaluate(sample, policy, own_container=own_container)
+
+
+NODE_ACTIONS = dict(identify=identify_here, allocate=allocate_here, observe=observe_here)
+NODE_RESULT, NODE_CONFLICT = "RLK_NODE_RESULT=", "RLK_NODE_CONFLICT="
+
+
+def node_entry(action, payload):
+    """Runs on the target node (see REMOTE_ENTRY); one marked result line, or a marked conflict."""
+    try:
+        result = NODE_ACTIONS[action](**json.loads(payload))
+    except ResourceConflict as error:
+        print(NODE_CONFLICT + json.dumps(str(error)), flush=True)
+        raise SystemExit(3) from error
+    print(NODE_RESULT + json.dumps(result), flush=True)
+
+
+def parse_node_output(stdout, returncode, stderr=""):
+    for line in stdout.splitlines():
+        if line.startswith(NODE_CONFLICT):
+            raise ResourceConflict(json.loads(line[len(NODE_CONFLICT) :]))
+    results = [line for line in stdout.splitlines() if line.startswith(NODE_RESULT)]
+    if returncode or len(results) != 1:
+        raise RuntimeError(f"remote node action failed (exit {returncode}): {stderr[-2000:]}")
+    return json.loads(results[0][len(NODE_RESULT) :])
+
+
+def node_call(node, action, **payload):
+    """NODE_ACTIONS[action] on `node`: in this process for the local node, else over ssh."""
+    if node["local"]:
+        return NODE_ACTIONS[action](**payload)
+    done = subprocess.run(
+        node_python(node["name"], action, payload), text=True, capture_output=True, timeout=120
+    )
+    return parse_node_output(done.stdout, done.returncode, done.stderr)
+
+
+def identify_nodes(aliases):
+    """Hostname and interface IP of each node, probed on the node itself; the first must be this host."""
+    nodes = []
+    for alias in aliases:
+        found = node_call(dict(name=alias, local=False), "identify", interface=NODE_INTERFACE)
+        nodes.append(dict(name=alias, local=found["hostname"] == socket.gethostname(), **found))
+    if len({n["hostname"] for n in nodes}) != len(nodes):
+        raise ValueError("node aliases must name distinct hosts")
+    if not nodes[0]["local"]:
+        raise ValueError(f"run the executor on the first node ({aliases[0]}); it hosts the rendezvous")
+    return nodes
+
+
+def allocate_nodes(nodes, gpus):
+    """Node-major allocation rows (global rank order): node k's GPUs follow node k-1's."""
+    rows = []
+    for node in nodes:
+        for row in node_call(node, "allocate", gpus=gpus):
+            rows.append(dict(row, node=node["hostname"], node_alias=node["name"], node_ip=node["ip"]))
+    return rows
+
+
+def observe(root, gpus, *, own_container=None, node=None):
     errors = []
     for attempt in range(5):
         try:
-            sample = snapshot(gpus)
-            receipt = evaluate(sample, resource_policy(root), own_container=own_container)
+            if node is None:
+                sample = snapshot(gpus)
+                receipt = evaluate(sample, resource_policy(root), own_container=own_container)
+            else:
+                sample, receipt = node_call(
+                    node, "observe", gpus=gpus, policy=resource_policy(root), own_container=own_container
+                )
+                sample["node"] = node["hostname"]
             if errors:
                 sample["bounded_observation_retries"] = errors
                 write(
@@ -72,10 +212,10 @@ def instability_exceeded(first_unstable, now):
     return now - first_unstable > UNSTABLE_OBSERVATION_LIMIT_SECONDS
 
 
-def stop_owned_container(cid, owner, timeout=15):
+def stop_owned_container(cid, owner, timeout=15, node=None):
     """Stop only a live container with our exact label; --rm may have won the race."""
     inspected = subprocess.run(
-        ["docker", "inspect", '--format={{index .Config.Labels "rl-align.seven-layer-N"}}', cid],
+        docker(node, "inspect", '--format={{index .Config.Labels "rl-align.seven-layer-N"}}', cid),
         text=True,
         capture_output=True,
     )
@@ -85,17 +225,15 @@ def stop_owned_container(cid, owner, timeout=15):
         raise RuntimeError("cannot verify own container identity: " + inspected.stderr)
     if inspected.stdout.strip() != owner:
         raise RuntimeError("refusing to stop a container whose ownership label differs")
-    stopped = subprocess.run(
-        ["docker", "stop", "--timeout", str(timeout), cid], text=True, capture_output=True
-    )
+    stopped = subprocess.run(docker(node, "stop", "--timeout", str(timeout), cid), text=True, capture_output=True)
     if stopped.returncode and "no such container" not in stopped.stderr.lower():
         raise RuntimeError("own container stop failed: " + stopped.stderr)
 
 
-def wait_idle(root, gpus):
+def wait_idle(root, gpus, node=None):
     while True:
         try:
-            sample, receipt = observe(root, gpus)
+            sample, receipt = observe(root, gpus, node=node)
             with (root / "gpu-samples.jsonl").open("a") as f:
                 f.write(json.dumps(sample) + "\n")
             write(root / "latest-preflight.json", receipt)
@@ -108,7 +246,8 @@ def wait_idle(root, gpus):
             time.sleep(30)
 
 
-def container_base(work, run, active, image, out, *, gpu=True, extra_env=()):
+def container_base(work, run, active, image, out, *, gpu=True, extra_env=(), model_dir=None):
+    """`docker create` argv (run it on the GPUs' node via docker()); model_dir outside work is mounted read-only."""
     ray_logs = out / "ray-runtime"
     ray_logs.mkdir(parents=True, exist_ok=True)
     command = [
@@ -127,6 +266,7 @@ def container_base(work, run, active, image, out, *, gpu=True, extra_env=()):
         f"type=bind,source={work}/models,target=/experiment/models,readonly",
         "--mount",
         f"type=bind,source={work}/data,target=/experiment/data,readonly",
+        *(["--mount", f"type=bind,source={model_dir},target={model_dir},readonly"] if model_dir else []),
         "--mount",
         f"type=bind,source={out},target=/outputs",
         "--mount",
@@ -169,7 +309,12 @@ def container_base(work, run, active, image, out, *, gpu=True, extra_env=()):
         ]
         for row in active:
             command += ["--device=" + row["render_node"]]
-        for gid in sorted({os.stat("/dev/kfd").st_gid, *[os.stat(r["render_node"]).st_gid for r in active]}):
+        if all("render_gid" in r for r in active):
+            # Multi-node rows carry the group ids observed on their own node (allocate_here).
+            gids = {*[r["kfd_gid"] for r in active], *[r["render_gid"] for r in active]}
+        else:
+            gids = {os.stat("/dev/kfd").st_gid, *[os.stat(r["render_node"]).st_gid for r in active]}
+        for gid in sorted(gids):
             command += ["--group-add", str(gid)]
     else:
         command += ["-e", "HIP_VISIBLE_DEVICES=", "-e", "CUDA_VISIBLE_DEVICES="]
@@ -182,6 +327,121 @@ def mapped(work, path):
 
 def actor_nproc(profile):
     return profile["actor"]["gpus"]
+
+
+SEVEN_LAYER_MODEL = "models/DeepSeek-V4-Flash-7L"
+
+
+def model_path(profile):
+    """Model directory inside containers: the profile's own (mounted at its host path) or the 7-layer copy."""
+    return profile["model"]["directory"] if "model" in profile else "/experiment/" + SEVEN_LAYER_MODEL
+
+
+def model_lock(work, profile):
+    """(host path, container path) of the profile's checkpoint lock."""
+    if "model" in profile:
+        path = work / profile["model"]["lock"]
+        return path, mapped(work, path)
+    path = SEVEN_LAYER_MODEL + "/checkpoint.lock.json"
+    return work / path, "/experiment/" + path
+
+
+def snapshot_sha256(work, profile):
+    return json.loads(model_lock(work, profile)[0].read_text())["safetensors_sha256"]
+
+
+def pp_split(profile):
+    """RLK_DSV4_PP_SPLIT ("n0,n1,..."; RL-Kernel native_pipeline.py pp2_split) from contiguous actor_pp_layers.
+
+    RL-Kernel has default splits only for 4 and 7 layers, so profiles with their own model set it.
+    """
+    stages = profile["actor_pp_layers"]
+    if [x for s in stages for x in s] != profile["original_layers"]:
+        raise ValueError("actor_pp_layers must split the original layers contiguously")
+    return ",".join(str(len(s)) for s in stages)
+
+
+def phase_parts(
+    work, run, active, image, profile, action, out, role,
+    *, port=None, version=0, policy=None, batch=None, resume=None, checkpoint=None,
+):  # fmt: skip
+    """The containers of one phase, as dicts (node, rows, out, suffix, command).
+
+    Actor: one container per node; node k runs torch.distributed.run with node_rank k over its rows
+    (rows are node-major, PP outermost, so node k holds stage k). Rollout: one container per engine
+    on the rows [e*tp, (e+1)*tp) that phase_acceptance.py checks engine e against, each writing to
+    its own out/engine-e. A single-node profile gives the one unchanged container.
+    """
+    if role == "actor":
+        nodes = node_count(profile)
+        per = len(active) // nodes
+        groups = [(active[k * per : (k + 1) * per], out, "" if nodes == 1 else f"-node-{k}", k) for k in range(nodes)]
+    else:
+        engines, tp = engine_count(profile), profile["rollout"]["gpus"]
+        groups = [
+            (active[e * tp : (e + 1) * tp], out if engines == 1 else out / f"engine-{e}", "", e) for e in range(engines)
+        ]
+    own_model = profile["model"]["directory"] if "model" in profile else None
+    parts = []
+    for rows, part_out, suffix, index in groups:
+        if len({r.get("node") for r in rows}) != 1:
+            raise ValueError("the GPUs of one container must sit on one node")
+        extra_env = ()
+        if role == "actor":
+            extra_env = ACTOR_ALLOCATOR_ENV
+            if node_count(profile) > 1:
+                extra_env += (f"NCCL_SOCKET_IFNAME={NODE_INTERFACE}", f"GLOO_SOCKET_IFNAME={NODE_INTERFACE}")
+            if own_model:
+                extra_env += ("RLK_DSV4_PP_SPLIT=" + pp_split(profile),)
+        command = container_base(work, run, rows, image, part_out, extra_env=extra_env, model_dir=own_model)
+        if role == "actor":
+            # Hostname "10" is interpreted as numeric IPv4 0.0.0.10 by c10d's
+            # dynamic bootstrap store. An explicit single-node loopback rendezvous
+            # avoids advertising that hostname; no framework source patch is needed.
+            # Across nodes the static rendezvous listens on node 0's NODE_INTERFACE address.
+            single = node_count(profile) == 1
+            command += [
+                "-m",
+                "torch.distributed.run",
+                "--rdzv_backend=static",
+                f"--nnodes={node_count(profile)}",
+                f"--node_rank={index}",
+                "--master_addr=" + ("127.0.0.1" if single else active[0]["node_ip"]),
+                "--master_port=" + str(port),
+                "--nproc_per_node=" + str(actor_nproc(profile) if single else len(rows)),
+            ]
+        command += [
+            "-m",
+            "verl.experimental.rl_kernel.phase_runtime",
+            action,
+            "--profile",
+            mapped(work, work / f"profiles/{profile['id']}.json"),
+            "--model",
+            model_path(profile),
+            "--suite",
+            "/experiment/evidence/fixed-input-suite.json",
+            "--snapshot-sha256",
+            snapshot_sha256(work, profile),
+            "--version",
+            str(version),
+            "--output",
+            "/outputs",
+            "--provenance",
+            mapped(work, run / "provenance.json"),
+        ]
+        for flag, value in [
+            ("--policy", policy),
+            ("--batch", batch),
+            ("--resume", resume),
+            ("--next-checkpoint", checkpoint),
+        ]:
+            if value is not None:
+                command += [flag, mapped(work, value)]
+        if role == "rollout" and engine_count(profile) > 1:
+            command += ["--engine-index", str(index)]
+        node = node_of(rows[0])
+        parts.append(dict(node=node, rows=rows, out=part_out, suffix=suffix, command=docker(node, *command[1:])))
+    return parts
 
 
 def compare_actor_scores(first, second):
@@ -238,9 +498,11 @@ def launch(
 ):
     out.mkdir(parents=True, exist_ok=False)
     role = "actor" if action.startswith("actor") else "rollout"
-    active = rows[: profile[role]["gpus"]]
+    # A rollout phase runs every engine at once, each on its own profile["rollout"]["gpus"].
+    needed = profile[role]["gpus"] * (engine_count(profile) if role == "rollout" else 1)
+    active = rows[:needed]
     gpus = [r["physical_gpu"] for r in active]
-    if len(active) != profile[role]["gpus"]:
+    if len(active) != needed:
         raise ValueError("selected physical GPU pool cannot satisfy unchanged target topology")
     phase_state = dict(
         group=profile["id"],
@@ -252,18 +514,25 @@ def launch(
         status="WAITING_FOR_SELECTED_DEVICES",
         timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
     )
+    if node_count(profile) > 1:
+        phase_state["nodes"] = [r["node"] for r in active]
     write(run / "current-phase.json", phase_state)
     retries = 0
     while True:
-        port = free_loopback_port() if role == "actor" else None
+        port = None
+        if role == "actor":
+            port = free_loopback_port() if node_count(profile) == 1 else free_port(active[0]["node_ip"])
         record = _launch_once(
             work, run, rows, image, profile, action, out, role, active, gpus, phase_state,
             port, retries, version, policy, batch, resume, checkpoint, timeout_seconds,
         )  # fmt: skip
         code = record["returncode"]
         if not code:
+            if action == "rollout-generate" and engine_count(profile) > 1:
+                merge_generation(out, [out / f"engine-{e}" for e in range(engine_count(profile))])
             return record
-        log_text = (out / "driver.log").read_text(errors="replace")
+        logs = sorted(out.glob("driver*.log")) + sorted(out.glob("engine-*/driver.log"))
+        log_text = "".join(path.read_text(errors="replace") for path in logs)
         if role == "actor" and is_rendezvous_port_race(log_text) and retries < RDZV_MAX_RETRIES - 1:
             # Port was taken between probe and container start; keep evidence, retry on a new port.
             retries += 1
@@ -296,6 +565,13 @@ def free_loopback_port():
         return rendezvous.getsockname()[1]
 
 
+def free_port(address):
+    """A port free on `address` (the first node's interface IP, which the multi-node rendezvous listens on)."""
+    with socket.socket() as rendezvous:
+        rendezvous.bind((address, 0))
+        return rendezvous.getsockname()[1]
+
+
 RDZV_MAX_RETRIES = 3
 
 
@@ -304,89 +580,102 @@ def is_rendezvous_port_race(log_text):
     return "EADDRINUSE" in log_text and ("DistNetworkError" in log_text or "failed to listen" in log_text)
 
 
+def discard_created(parts, cids, owner):
+    """Remove containers this phase created but never started (`--rm` acts only after a run)."""
+    for part, cid in zip(parts, cids):
+        label = subprocess.run(
+            docker(part["node"], "inspect", '--format={{index .Config.Labels "rl-align.seven-layer-N"}}', cid),
+            text=True,
+            capture_output=True,
+        )
+        if not label.returncode and label.stdout.strip() == owner:
+            subprocess.run(docker(part["node"], "rm", cid), text=True, capture_output=True)
+
+
 def _launch_once(
     work, run, rows, image, profile, action, out, role, active, gpus, phase_state,
     port, retries, version, policy, batch, resume, checkpoint, timeout_seconds,
 ):  # fmt: skip
-    wait_idle(run, gpus)
+    def idle(part):
+        part_gpus = [r["physical_gpu"] for r in part["rows"]]
+        if part["node"] is None:
+            wait_idle(run, part_gpus)
+        else:
+            wait_idle(run, part_gpus, node=part["node"])
+
+    def stop_all(cids, **kw):
+        for part, cid in zip(parts, cids):
+            stop_owned_container(cid, run.name, node=part["node"], **kw)
+
     # Actor phases allocate 10 GiB sparse-attention backward workspaces between many smaller
     # tensors; expandable segments keep the caching allocator from stranding them (allocator
-    # placement only, no numerical effect).
-    command = container_base(
-        work, run, active, image, out, extra_env=ACTOR_ALLOCATOR_ENV if role == "actor" else ()
-    )
-    if role == "actor":
-        # Hostname "10" is interpreted as numeric IPv4 0.0.0.10 by c10d's
-        # dynamic bootstrap store. An explicit single-node loopback rendezvous
-        # avoids advertising that hostname; no framework source patch is needed.
-        command += [
-            "-m",
-            "torch.distributed.run",
-            "--rdzv_backend=static",
-            "--nnodes=1",
-            "--node_rank=0",
-            "--master_addr=127.0.0.1",
-            "--master_port=" + str(port),
-            "--nproc_per_node=" + str(actor_nproc(profile)),
-        ]
-    command += [
-        "-m",
-        "verl.experimental.rl_kernel.phase_runtime",
-        action,
-        "--profile",
-        mapped(work, work / f"profiles/{profile['id']}.json"),
-        "--model",
-        "/experiment/models/DeepSeek-V4-Flash-7L",
-        "--suite",
-        "/experiment/evidence/fixed-input-suite.json",
-        "--snapshot-sha256",
-        json.loads((work / "models/DeepSeek-V4-Flash-7L/checkpoint.lock.json").read_text())[
-            "safetensors_sha256"
-        ],
-        "--version",
-        str(version),
-        "--output",
-        "/outputs",
-        "--provenance",
-        mapped(work, run / "provenance.json"),
-    ]
-    for flag, value in [
-        ("--policy", policy),
-        ("--batch", batch),
-        ("--resume", resume),
-        ("--next-checkpoint", checkpoint),
-    ]:
-        if value is not None:
-            command += [flag, mapped(work, value)]
-    write(out / "command.json", command)
-    cid = subprocess.check_output(command, text=True).strip()
-    write(out / "container.json", dict(container_id=cid, action=action, version=version, profile=profile))
-    # Creating a container is not a reservation; guard again immediately at actual start.
-    wait_idle(run, gpus)
-    phase_state.update(
-        status="RUNNING", container_id=cid, timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat()
-    )
+    # placement only, no numerical effect). See phase_parts for ACTOR_ALLOCATOR_ENV.
+    parts = phase_parts(
+        work, run, active, image, profile, action, out, role, port=port, version=version,
+        policy=policy, batch=batch, resume=resume, checkpoint=checkpoint,
+    )  # fmt: skip
+    for part in parts:
+        idle(part)
+    cids = []
+    try:
+        for part in parts:
+            write(part["out"] / f"command{part['suffix']}.json", part["command"])
+            cid = subprocess.check_output(part["command"], text=True).strip()
+            cids.append(cid)
+            write(
+                part["out"] / f"container{part['suffix']}.json",
+                dict(container_id=cid, action=action, version=version, profile=profile),
+            )
+        # Creating a container is not a reservation; guard again immediately at actual start.
+        for part in parts:
+            idle(part)
+    except BaseException:
+        discard_created(parts, cids, run.name)
+        raise
+    if len(parts) == 1:
+        phase_state.update(
+            status="RUNNING", container_id=cids[0], timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat()
+        )
+    else:
+        phase_state.update(
+            status="RUNNING",
+            container_ids=cids,
+            timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        )
     write(run / "current-phase.json", phase_state)
     began = time.monotonic()
     next_sample = 0.0
     first_unstable = None
-    with (out / "driver.log").open("w") as log:
-        proc = subprocess.Popen(["docker", "start", "-a", cid], stdout=log, stderr=subprocess.STDOUT)
-        while proc.poll() is None:
+    with contextlib.ExitStack() as logs:
+        procs = []
+        for part, cid in zip(parts, cids):
+            log = logs.enter_context((part["out"] / f"driver{part['suffix']}.log").open("w"))
+            procs.append(
+                subprocess.Popen(docker(part["node"], "start", "-a", cid), stdout=log, stderr=subprocess.STDOUT)
+            )
+        while any(proc.poll() is None for proc in procs):
             time.sleep(1)
             elapsed = time.monotonic() - began
             if elapsed > timeout_seconds:
-                stop_owned_container(cid, run.name, timeout=30)
+                stop_all(cids, timeout=30)
                 raise TimeoutError(
                     f"own phase exceeded {timeout_seconds}s timeout; retained logs and checkpoints"
                 )
+            if len(procs) > 1 and any(proc.poll() not in (None, 0) for proc in procs):
+                # A failed container leaves its peers waiting on collectives; stop them too.
+                stop_all(cids)
+                for proc in procs:
+                    proc.wait()
+                break
             if elapsed >= next_sample:
                 next_sample = elapsed + 5
                 try:
-                    sample, _ = observe(run, gpus, own_container=cid)
+                    for part, cid in zip(parts, cids):
+                        part_gpus = [r["physical_gpu"] for r in part["rows"]]
+                        sample, _ = observe(run, part_gpus, own_container=cid, node=part["node"])
+                        with (run / "gpu-samples.jsonl").open("a") as f:
+                            f.write(json.dumps(sample) + "\n")
                     first_unstable = None
-                    with (run / "gpu-samples.jsonl").open("a") as f:
-                        f.write(json.dumps(sample) + "\n")
                 except Exception as error:
                     now = time.monotonic()
                     unstable = isinstance(
@@ -404,17 +693,22 @@ def _launch_once(
                             f"observation unstable continuously for {now - first_unstable:.0f}s "
                             f"(limit {UNSTABLE_OBSERVATION_LIMIT_SECONDS}s): {error}"
                         )
-                    write(out / "external-conflict.json", dict(error=str(error), container_id=cid))
-                    stop_owned_container(cid, run.name)
-                    proc.wait()
+                    conflict = dict(error=str(error), container_id=cids[0])
+                    if len(cids) > 1:
+                        conflict = dict(error=str(error), container_ids=cids)
+                    write(out / "external-conflict.json", conflict)
+                    stop_all(cids)
+                    for proc in procs:
+                        proc.wait()
                     if unstable:
                         raise error
                     raise
-        code = proc.returncode
+        codes = [proc.returncode for proc in procs]
+        code = next((c for c in codes if c), 0)
     record = dict(
         action=action,
         version=version,
-        container_id=cid,
+        container_id=cids[0],
         returncode=code,
         seconds=time.monotonic() - began,
         active_gpus=len(active),
@@ -425,12 +719,21 @@ def _launch_once(
         rendezvous_retries=retries,
         timeout_seconds=timeout_seconds,
     )
+    if len(parts) > 1:
+        del record["container_id"]
+        record["containers"] = [
+            dict(node=part["rows"][0].get("node"), output=str(part["out"]), container_id=cid, returncode=c)
+            for part, cid, c in zip(parts, cids, codes)
+        ]
     write(out / "execution.json", record)
     write(run / "current-phase.json", dict(phase_state, **record))
     return record
 
 
-def verify(work, run, image, profile, actor, rollout, policy, out, *, suite=None):
+def verify(
+    work, run, image, profile, actor, rollout, policy, out, *, suite=None, engine_index=None,
+    output="verification.json",
+):  # fmt: skip
     command = container_base(work, run, [], image, out, gpu=False)
     command += [
         "-m",
@@ -446,22 +749,168 @@ def verify(work, run, image, profile, actor, rollout, policy, out, *, suite=None
         "--policy",
         mapped(work, policy),
         "--model-lock",
-        "/experiment/models/DeepSeek-V4-Flash-7L/checkpoint.lock.json",
+        model_lock(work, profile)[1],
         "--suite",
         mapped(work, suite or work / "evidence/fixed-input-suite.json"),
         "--snapshot-sha256",
-        json.loads((work / "models/DeepSeek-V4-Flash-7L/checkpoint.lock.json").read_text())[
-            "safetensors_sha256"
-        ],
+        snapshot_sha256(work, profile),
         "--output",
-        "/outputs/verification.json",
+        "/outputs/" + output,
     ]
+    if engine_index is not None:
+        command += ["--engine-index", str(engine_index)]
     cid = subprocess.check_output(command, text=True).strip()
-    with (out / "verifier.log").open("w") as log:
+    log_name = "verifier.log" if engine_index is None else f"verifier-engine-{engine_index}.log"
+    with (out / log_name).open("w") as log:
         result = subprocess.run(["docker", "start", "-a", cid], stdout=log, stderr=subprocess.STDOUT)
     if result.returncode:
-        raise RuntimeError("independent verifier failed: " + str(out / "verification.json"))
-    return json.loads((out / "verification.json").read_text())
+        raise RuntimeError("independent verifier failed: " + str(out / output))
+    return json.loads((out / output).read_text())
+
+
+def verify_engines(work, run, image, profile, actor, rollout, policy, out, *, suite=None, merged=False):
+    """verify() once per rollout engine; one engine keeps the single unchanged call.
+
+    Engine e's evidence is rollout/engine-e. For a merged generation (merged=True) the actor scored the
+    merged suite, so engine e is checked through rollout/verify-engine-e: its own placement and weight
+    readback with the merged scores (verification_view). verification.json then holds every engine's
+    result; token counts are summed over engines.
+    """
+    engines = engine_count(profile)
+    if engines == 1:
+        return verify(work, run, image, profile, actor, rollout, policy, out, suite=suite)
+    results = []
+    for e in range(engines):
+        evidence = verification_view(rollout, e) if merged else rollout / f"engine-{e}"
+        results.append(
+            verify(
+                work, run, image, profile, actor, evidence, policy, out, suite=suite, engine_index=e,
+                output=f"verification-engine-{e}.json",
+            )  # fmt: skip
+        )
+    combined = combine_verifications(results)
+    write(out / "verification.json", combined)
+    return combined
+
+
+def combine_verifications(results):
+    status = "PASS" if all(r["status"] == "PASS" for r in results) else "FAIL"
+    return dict(
+        status=status,
+        scope="every rollout engine verified separately; token counts summed over engines",
+        rank_and_weight_readback="PASS" if all(r.get("rank_and_weight_readback") == "PASS" for r in results) else "FAIL",
+        expected_tokens=sum(r["expected_tokens"] for r in results),
+        compared_tokens=sum(r["compared_tokens"] for r in results),
+        mismatch_count=sum(r["mismatch_count"] for r in results),
+        mean_abs_diff=max(r["mean_abs_diff"] for r in results),
+        max_abs_diff=max(r["max_abs_diff"] for r in results),
+        engines=results,
+    )
+
+
+# ---- several rollout engines: merge their generations in global sample order ----
+
+ENGINE_EVIDENCE = ("rollout-ranks.json", "policy-raw-readback.json", "readback")
+
+
+def merge_generation(out, engine_dirs):
+    """Merge per-engine generations into out/ as one engine would have written them.
+
+    Engine e generated the global samples j with (j // samples_per_prompt) % engines == e (verl
+    phase_runtime.py rollout_phase) and wrote them, in increasing j, to its generated-batch.json,
+    generated-suite.json and scores.json (sample-<local>.f32). The merge writes the same three files
+    and sample-<j>.f32 for all samples in increasing j, which is what actor-update, actor-audit,
+    phase_acceptance.py, phase_update_acceptance.py and training() read. Score bytes are copied
+    unchanged (their sha256 is checked); the scores manifest names the suite it now belongs to.
+    """
+    out = Path(out)
+    batches = [json.loads((d / "generated-batch.json").read_text()) for d in engine_dirs]
+    first = batches[0]
+    engines = len(engine_dirs)
+    for e, b in enumerate(batches):
+        same = all(b[k] == first[k] for k in ("weight_version", "generation_source", "request"))
+        if b["engine_index"] != e or b["engines"] != engines or not same:
+            raise ValueError(f"engine {e} generation does not belong to this merge")
+        if [c["id"] for c in b["samples"]] != [f"fresh-{b['weight_version']}-{j}" for j in b["sample_indices"]]:
+            raise ValueError(f"engine {e} sample ids do not match its global sample indices")
+    request = first["request"]
+    total = len(request["prompts"]) * request["samples_per_prompt"]
+    owner = {}
+    for e, b in enumerate(batches):
+        for j in b["sample_indices"]:
+            if j in owner:
+                raise ValueError(f"sample {j} generated by engines {owner[j]} and {e}")
+            owner[j] = e
+    if sorted(owner) != list(range(total)):
+        raise ValueError("engines did not generate every requested sample exactly once")
+    samples, rows, sources = [None] * total, [None] * total, []
+    for e, (directory, b) in enumerate(zip(engine_dirs, batches)):
+        suite = json.loads((directory / "generated-suite.json").read_text())
+        if suite["samples"] != b["samples"]:
+            raise ValueError(f"engine {e} generated suite differs from its batch")
+        scores = json.loads((directory / "scores.json").read_text())
+        if [r["id"] for r in scores["rows"]] != [c["id"] for c in b["samples"]]:
+            raise ValueError(f"engine {e} scores do not cover its samples in order")
+        sources.append(scores)
+        for j, sample, row in zip(b["sample_indices"], b["samples"], scores["rows"]):
+            data = (directory / row["file"]).read_bytes()
+            if hashlib.sha256(data).hexdigest() != row["sha256"]:
+                raise ValueError(f"engine {e} score file {row['file']} hash differs")
+            name = f"sample-{j:04d}.f32"
+            (out / name).write_bytes(data)
+            samples[j], rows[j] = sample, dict(row, file=name)
+    for key in ("dtype", "encoding", "snapshot_sha256", "temperature", "top_k", "top_p"):
+        if any(s[key] != sources[0][key] for s in sources):
+            raise ValueError(f"engine score manifests differ in {key}")
+    # Written as verl phase_runtime.py write() does, so the suite hash is that of these bytes.
+    suite_text = json.dumps(dict(samples=samples, scope=json.loads(
+        (engine_dirs[0] / "generated-suite.json").read_text())["scope"]), indent=2) + "\n"  # fmt: skip
+    (out / "generated-suite.json").write_text(suite_text)
+    manifest = {k: sources[0][k] for k in ("dtype", "encoding", "snapshot_sha256", "temperature", "top_k", "top_p")}
+    manifest.update(
+        input_suite_sha256=hashlib.sha256(suite_text.encode()).hexdigest(),
+        producer=dict(
+            engine=sources[0]["producer"]["engine"],
+            weight_version=first["weight_version"],
+            role="rollout",
+            merged_from=[s["producer"] for s in sources],
+        ),
+        rows=rows,
+    )
+    write(out / "scores.json", manifest)
+    write(
+        out / "generated-batch.json",
+        dict(
+            weight_version=first["weight_version"],
+            engines=engines,
+            sample_indices=list(range(total)),
+            merged_from=[str(d.name) for d in engine_dirs],
+            generation_source=first["generation_source"],
+            samples=samples,
+            request=request,
+            # Engines generate concurrently; the slowest engine bounds the phase.
+            generation_seconds=max(b["generation_seconds"] for b in batches),
+            engine_generation_seconds=[b["generation_seconds"] for b in batches],
+            response_tokens=sum(b["response_tokens"] for b in batches),
+        ),
+    )
+
+
+def verification_view(rollout, engine):
+    """rollout/verify-engine-e: engine e's placement and readback (links) with the merged scores (copies).
+
+    phase_acceptance.py reads all of these from one --rollout directory and requires score files to
+    resolve inside it, so the scores are copied; the readback tensors are only linked.
+    """
+    view = Path(rollout) / f"verify-engine-{engine}"
+    view.mkdir()
+    for name in ENGINE_EVIDENCE:
+        (view / name).symlink_to(Path("..") / f"engine-{engine}" / name)
+    manifest = json.loads((Path(rollout) / "scores.json").read_text())
+    for row in manifest["rows"]:
+        (view / row["file"]).write_bytes((Path(rollout) / row["file"]).read_bytes())
+    (view / "scores.json").write_bytes((Path(rollout) / "scores.json").read_bytes())
+    return view
 
 
 def sha256_file(path):
@@ -639,9 +1088,10 @@ def training(
             batch=post / "generated-batch.json",
             timeout_seconds=timeout,
         )
-        fresh = verify(
-            work, run, image, profile, audit, post, policy, audit, suite=post / "generated-suite.json"
-        )
+        fresh = verify_engines(
+            work, run, image, profile, audit, post, policy, audit, suite=post / "generated-suite.json",
+            merged=True,
+        )  # fmt: skip
         fixed_actor = group / f"v{version + 1}-fixed-actor"
         launch(
             work,
@@ -668,7 +1118,7 @@ def training(
             policy=policy,
             timeout_seconds=timeout,
         )
-        fixed = verify(work, run, image, profile, fixed_actor, fixed_rollout, policy, fixed_actor)
+        fixed = verify_engines(work, run, image, profile, fixed_actor, fixed_rollout, policy, fixed_actor)
         receipt.update(
             post_update_fresh_and_fixed_verification="PASS",
             fresh_verification=fresh,
@@ -717,11 +1167,12 @@ def training(
     return result
 
 
-def acquire_gpu_locks(work, gpus, stack):
+def acquire_gpu_locks(work, gpus, stack, node=None):
     """Hold one exclusive flock per physical GPU plus the legacy global lock in shared mode.
 
     Disjoint pools can run concurrently; overlapping pools and old-style exclusive
     holders of execute-N.lock conflict. On failure everything taken is released.
+    With `node` (a hostname) the GPU lock names carry it, one set per node of a multi-node run.
     """
     with contextlib.ExitStack() as taken:
         legacy = taken.enter_context((work / "execute-N.lock").open("a"))
@@ -731,7 +1182,7 @@ def acquire_gpu_locks(work, gpus, stack):
             raise RuntimeError("legacy execute-N.lock is held exclusively by another driver") from exc
         names, busy = [], []
         for g in sorted(gpus):
-            name = f"execute-N-gpu{g}.lock"
+            name = f"execute-N-gpu{g}.lock" if node is None else f"execute-N-{node}-gpu{g}.lock"
             handle = taken.enter_context((work / name).open("a"))
             try:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -818,13 +1269,35 @@ def check_health_receipt(health, image, gpus, profiles_to_run):
         )
 
 
+def check_node_health_receipts(receipts, image, gpus, profile):
+    """One receipt per node, each qualifying that node's GPUs for the profile's per-node share.
+
+    These receipts qualify each node's own GPUs and intra-node RCCL only; nothing here qualifies
+    communication across nodes.
+    """
+    if len(receipts) != node_count(profile):
+        raise ValueError(f"{profile['id']} needs one health receipt per node, in node order")
+    share = dict(profile, peak_physical_gpus=-(-profile["peak_physical_gpus"] // node_count(profile)))
+    for health in receipts:
+        check_health_receipt(health, image, gpus, [share])
+
+
 def run(
     work, image, gpus, groups, runtime_lock, shared_policy, health_receipt, fixed_actor=None,
-    *, target_only=False, correctness_run=None, resume_target=None, target_dataset="dapo",
+    *, target_only=False, correctness_run=None, resume_target=None, target_dataset="dapo", nodes=None,
 ):  # fmt: skip
-    targets = {p["id"]: p for p in profiles()}
+    """health_receipt: one path; for a multi-node group, a list with one path per node (`nodes` order)."""
+    targets = {p["id"]: p for p in all_profiles()}
     if not groups or len(set(groups)) != len(groups) or set(groups) - set(targets):
         raise ValueError("select unique groups from N1..N5")
+    multi = [targets[g] for g in groups if node_count(targets[g]) > 1]
+    if multi:
+        if len(groups) != 1:
+            raise ValueError("a multi-node group runs alone")
+        if not nodes or len(set(nodes)) != len(nodes) or len(nodes) != node_count(multi[0]):
+            raise ValueError(f"{groups[0]} needs {node_count(multi[0])} distinct --nodes, the first one this host")
+    elif nodes:
+        raise ValueError("--nodes is only valid with a multi-node group")
     if not gpus or len(set(gpus)) != len(gpus) or any(g not in range(8) for g in gpus):
         raise ValueError("select unique physical GPU ordinals in 0..7")
     if target_dataset not in TARGET_DATASETS:
@@ -847,29 +1320,49 @@ def run(
     # N5 always runs last so it can never delay or block N1..N4.
     primary = [targets[name] for name in sorted(groups, key=lambda n: n == "N5")]
     common_profile = next((p for p in primary if p["id"] != "N5"), targets["N1"])
-    if any(p["peak_physical_gpus"] > len(gpus) for p in primary):
+    if any(p["peak_physical_gpus"] > len(gpus) * node_count(p) for p in primary):
         raise ValueError("physical pool too small; do not reduce target TP")
     runs = work / "runs-N"
     runs.mkdir(exist_ok=True)
+    hosts = identify_nodes(nodes) if multi else None
+    if multi:
+        for host in hosts:
+            found = subprocess.check_output(
+                docker(host, "image", "inspect", "--format={{.Id}}", image), text=True
+            ).strip()
+            if found != image:
+                raise ValueError(f"image on {host['name']} is {found}, not {image}")
     with contextlib.ExitStack() as locks:
-        gpu_locks = acquire_gpu_locks(work, gpus, locks)
+        if multi:
+            gpu_locks = [n for host in hosts for n in acquire_gpu_locks(work, gpus, locks, node=host["hostname"])]
+        else:
+            gpu_locks = acquire_gpu_locks(work, gpus, locks)
         run_root = runs / (
             datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:8]
         )
         run_root.mkdir()
         if not health_receipt:
             raise ValueError("single-GPU health and eight-GPU communication receipt required")
-        health = json.loads(health_receipt.read_text())
-        check_health_receipt(health, image, gpus, primary)
+        if multi:
+            receipts = [json.loads(Path(path).read_text()) for path in health_receipt]
+            check_node_health_receipts(receipts, image, gpus, multi[0])
+        else:
+            receipts = [json.loads(health_receipt.read_text())]
+            check_health_receipt(receipts[0], image, gpus, primary)
+        health = receipts[0]
         if shared_policy:
             policy = json.loads(shared_policy.read_text())
             import hashlib
 
-            if health["resource_policy_sha256"] != hashlib.sha256(shared_policy.read_bytes()).hexdigest():
+            digest = hashlib.sha256(shared_policy.read_bytes()).hexdigest()
+            if any(r["resource_policy_sha256"] != digest for r in receipts):
                 raise ValueError("shared exception changed since health qualification")
             write(run_root / "resource-policy-lock.json", policy)
-        write(run_root / "health-receipt.json", health)
-        rows = allocation(gpus)
+        if multi:
+            write(run_root / "health-receipt.json", dict(nodes={h["hostname"]: r for h, r in zip(hosts, receipts)}))
+        else:
+            write(run_root / "health-receipt.json", health)
+        rows = allocate_nodes(hosts, gpus) if multi else allocation(gpus)
         write(run_root / "allocation.json", rows)
         runtime = json.loads(runtime_lock.read_text())
         if runtime["image_id"] != image:
@@ -877,7 +1370,7 @@ def run(
         write(run_root / "provenance.json", build_provenance(image, runtime))
         summary = {
             p["id"]: dict(status="NOT_RUN", fixed_weight="NOT_RUN", updates=0, target_load="NOT_RUN")
-            for p in profiles()
+            for p in (multi or profiles())
         }
         for name, record in correctness_from.items():
             summary[name]["correctness_from"] = record
@@ -892,17 +1385,20 @@ def run(
             )
         for name in set(summary) - set(groups):
             summary[name].update(status="DEFERRED", reason="not selected for this run")
-        write(
-            run_root / "resource-policy.json",
-            dict(
-                selected_physical_gpus=gpus,
-                gpu_locks=gpu_locks,
-                selected_groups=groups,
-                machine_gpus=8,
-                local_lock_is_reservation=False,
-                phase_checks="actual active devices only",
-            ),
+        policy_record = dict(
+            selected_physical_gpus=gpus,
+            gpu_locks=gpu_locks,
+            selected_groups=groups,
+            machine_gpus=8,
+            local_lock_is_reservation=False,
+            phase_checks="actual active devices only",
         )
+        if multi:
+            policy_record.update(
+                nodes=hosts,
+                cross_node_communication="not qualified by the per-node health receipts",
+            )
+        write(run_root / "resource-policy.json", policy_record)
         write(run_root / "summary.json", summary)
         summarize(run_root)
         common = fixed_actor or run_root / "common-fixed-actor"
@@ -954,7 +1450,9 @@ def run(
                 policies[name] = policy0
                 rollout = base / "fixed-rollout"
                 launch(work, run_root, rows, image, profile, "rollout-score", rollout, policy=policy0)
-                verification = verify(work, run_root, image, profile, reference, rollout, policy0, rollout)
+                verification = verify_engines(
+                    work, run_root, image, profile, reference, rollout, policy0, rollout
+                )
                 summary[name].update(fixed_weight="PASS", fixed_verification=verification)
                 write(run_root / "summary.json", summary)
                 summarize(run_root)
@@ -1019,7 +1517,7 @@ def run(
                     summary[name]["status"] = "FAIL"
             write(run_root / "summary.json", summary)
             summarize(run_root)
-        if "N5" not in groups:
+        if "N5" in summary and "N5" not in groups:
             summary["N5"].update(
                 status="DEFERRED",
                 reason="not selected for this run; N5 EP4 experimental, GPU acceptance pending; no EP1 substitution",
@@ -1038,10 +1536,13 @@ def main():
     ap.add_argument("--work", type=Path, required=True)
     ap.add_argument("--image", required=True)
     ap.add_argument("--gpus", nargs="+", type=int, required=True)
-    ap.add_argument("--groups", nargs="+", choices=["N1", "N2", "N3", "N4", "N5"], required=True)
+    ap.add_argument("--groups", nargs="+", choices=[p["id"] for p in all_profiles()], required=True)
     ap.add_argument("--runtime-lock", type=Path, required=True)
     ap.add_argument("--resource-policy", type=Path)
-    ap.add_argument("--health-receipt", type=Path, required=True)
+    ap.add_argument(
+        "--health-receipt", type=Path, nargs="+", required=True, help="one per node of a multi-node group"
+    )
+    ap.add_argument("--nodes", nargs="+", help="ssh aliases of a multi-node group's nodes; the first is this host")
     ap.add_argument("--fixed-actor", type=Path)
     ap.add_argument(
         "--target-only",
@@ -1069,6 +1570,8 @@ def main():
         ap.error("--target-only requires --correctness-run")
     if (args.correctness_run or args.resume_target) and not args.target_only:
         ap.error("--correctness-run/--resume-target require --target-only")
+    if not args.nodes and len(args.health_receipt) != 1:
+        ap.error("several --health-receipt paths need --nodes")
     run(
         args.work.resolve(),
         args.image,
@@ -1076,12 +1579,13 @@ def main():
         args.groups,
         args.runtime_lock.resolve(),
         args.resource_policy,
-        args.health_receipt,
+        args.health_receipt if args.nodes else args.health_receipt[0],
         args.fixed_actor,
         target_only=args.target_only,
         correctness_run=args.correctness_run,
         resume_target=args.resume_target,
         target_dataset=args.target_dataset,
+        nodes=args.nodes,
     )
 
 

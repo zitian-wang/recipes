@@ -1310,3 +1310,306 @@ def test_lock_refuses_an_index_that_disagrees_with_the_shards(tmp_path):
     dump(model / "config.json", dict(num_hidden_layers=3))
     with pytest.raises(ValueError, match="num_hidden_layers"):
         lock_checkpoint.lock(model, tmp_path / "lock.json")
+
+
+# ---- multi-node executor: per-node commands, engines, merge (no ssh, no docker) ----
+
+
+def m4h_rows(local_host):
+    hosts = [(local_host, "host07", "10.0.0.7"), ("remote-host", "host08", "10.0.0.8")]
+    return [
+        dict(
+            physical_gpu=g,
+            pci_bus_id=f"0000:{g:02x}:00.0",
+            render_node=f"/dev/dri/renderD{128 + 8 * g}",
+            kfd_gpu_id=1000 + 10 * k + g,
+            kfd_gid=44 + k,
+            render_gid=109 + k,
+            node=host,
+            node_alias=alias,
+            node_ip=ip,
+        )
+        for k, (host, alias, ip) in enumerate(hosts)
+        for g in range(8)
+    ]
+
+
+def m4h_work(tmp_path):
+    execute, matrix = load_execute(), load("matrix")
+    profile = matrix.m4_half_profile()
+    work = tmp_path / "work"
+    dump(work / profile["model"]["lock"], dict(safetensors_sha256="snap43"))
+    return execute, profile, work, work / "runs-N" / "run-a"
+
+
+def env_of(command):
+    return {command[i + 1] for i, a in enumerate(command) if a == "-e"}
+
+
+def remote_argv(command):
+    """The docker argv a remote command runs: ssh ... -- <alias> 'sudo -n docker ...'."""
+    import shlex
+
+    assert command[:2] == ["ssh", "-o"] and command[command.index("--") + 1] == "host08"
+    argv = shlex.split(command[-1])
+    assert argv[:3] == ["sudo", "-n", "docker"]
+    return ["docker", *argv[3:]]
+
+
+def test_m4h_actor_has_one_container_per_node_with_a_two_node_rendezvous(tmp_path):
+    import socket
+
+    execute, profile, work, run = m4h_work(tmp_path)
+    rows = m4h_rows(socket.gethostname())
+    out = run / "M4H" / "actor"
+    parts = execute.phase_parts(work, run, rows, "img", profile, "actor-score", out, "actor", port=29511)
+    assert [p["suffix"] for p in parts] == ["-node-0", "-node-1"] and all(p["out"] == out for p in parts)
+    local, remote = parts[0]["command"], remote_argv(parts[1]["command"])
+    assert local[:2] == ["docker", "create"] and parts[0]["node"]["local"] and not parts[1]["node"]["local"]
+    for k, command in enumerate([local, remote]):
+        assert command[command.index("torch.distributed.run") + 1 :][:6] == [
+            "--rdzv_backend=static",
+            "--nnodes=2",
+            f"--node_rank={k}",
+            "--master_addr=10.0.0.7",
+            "--master_port=29511",
+            "--nproc_per_node=8",
+        ]
+        assert {
+            "NCCL_SOCKET_IFNAME=eth0",
+            "GLOO_SOCKET_IFNAME=eth0",
+            "RLK_DSV4_PP_SPLIT=22,21",
+            "HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7",
+            "RLK_ALLOWED_KFD_GPU_IDS=" + ",".join(str(1000 + 10 * k + g) for g in range(8)),
+        } <= env_of(command)
+        assert [a for a in command if a.startswith("--device=/dev/dri")] == [
+            f"--device=/dev/dri/renderD{128 + 8 * g}" for g in range(8)
+        ]
+        assert command[command.index("--group-add") + 1] == str(44 + k)
+        model = "/models/DeepSeek-V4-Flash"
+        assert f"type=bind,source={model},target={model},readonly" in command
+        assert command[command.index("--model") + 1] == model
+        assert command[command.index("--snapshot-sha256") + 1] == "snap43"
+        assert command[command.index("--profile") + 1] == "/experiment/profiles/M4H.json"
+        assert "--engine-index" not in command
+
+
+def test_m4h_rollout_runs_one_engine_per_node_with_its_own_output(tmp_path):
+    import socket
+
+    execute, profile, work, run = m4h_work(tmp_path)
+    rows = m4h_rows(socket.gethostname())
+    out = run / "M4H" / "fixed-rollout"
+    parts = execute.phase_parts(
+        work, run, rows, "img", profile, "rollout-score", out, "rollout", policy=run / "M4H/policy-v0.pt"
+    )
+    assert [p["out"] for p in parts] == [out / "engine-0", out / "engine-1"]
+    for k, command in enumerate([parts[0]["command"], remote_argv(parts[1]["command"])]):
+        assert command[-2:] == ["--engine-index", str(k)]
+        assert f"type=bind,source={out / f'engine-{k}'},target=/outputs" in command
+        assert "torch.distributed.run" not in command
+        assert not {e for e in env_of(command) if e.startswith(("NCCL_", "RLK_DSV4_PP_SPLIT"))}
+        assert {r["node"] for r in parts[k]["rows"]} == {rows[8 * k]["node"]}
+
+
+def test_remote_docker_command_round_trips_through_ssh_quoting():
+    import shlex
+
+    execute = load_execute()
+    node = dict(name="host08", hostname="h", ip="1", local=False)
+    args = ("inspect", '--format={{index .Config.Labels "rl-align.seven-layer-N"}}', "cid")
+    assert execute.docker(None, *args) == ["docker", *args]
+    assert execute.docker(dict(node, local=True), *args) == ["docker", *args]
+    command = execute.docker(node, *args)
+    assert command[:6] == ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", "--"]
+    assert shlex.split(command[-1]) == ["sudo", "-n", "docker", *args]
+    remote = execute.node_python("host08", "observe", dict(gpus=[0, 1], policy=None, own_container="c"))
+    argv = shlex.split(remote[-1])
+    assert argv[:2] == ["python3", "-c"] and argv[3:5] == [str(execute.HERE), "observe"]
+    assert json.loads(argv[5]) == dict(gpus=[0, 1], policy=None, own_container="c")
+
+
+def test_node_output_and_interface_parsing():
+    execute = load_execute()
+    assert execute.parse_node_output('noise\nRLK_NODE_RESULT={"a": 1}\n', 0) == {"a": 1}
+    with pytest.raises(execute.ResourceConflict, match="external PID 7"):
+        execute.parse_node_output('RLK_NODE_CONFLICT="unapproved external PID 7"\n', 3)
+    with pytest.raises(RuntimeError, match="exit 1"):
+        execute.parse_node_output("", 1, "Traceback")
+    shown = (
+        "2: eth0    inet 192.0.2.17/24 brd 192.0.2.255 scope global eth0\\"
+        "       valid_lft forever preferred_lft forever\n"
+    )
+    assert execute.interface_ipv4(shown) == "192.0.2.17"
+    with pytest.raises(RuntimeError, match="one IPv4"):
+        execute.interface_ipv4("")
+
+
+def engine_output(directory, engine, engines, version, count, prompts):
+    """What verl rollout_phase writes for one engine (phase_runtime.py rollout-generate branch)."""
+    import hashlib
+    import struct
+
+    request = dict(samples_per_prompt=count, max_tokens=8, prompts=[dict(prompt_ids=[p]) for p in range(prompts)])
+    local = [j for j in range(prompts * count) if (j // count) % engines == engine]
+    samples = [
+        dict(id=f"fresh-{version}-{j}", prompt_ids=[j // count], response_ids=[j, j + 1], raw_reward=float(j))
+        for j in local
+    ]
+    directory.mkdir(parents=True)
+    dump(directory / "generated-suite.json", dict(samples=samples, scope="actual native verl generated samples"))
+    rows = []
+    for i, j in enumerate(local):
+        data = struct.pack("<2f", -j, -j - 0.5)
+        (directory / f"sample-{i:04d}.f32").write_bytes(data)
+        rows.append(dict(id=f"fresh-{version}-{j}", file=f"sample-{i:04d}.f32", sha256=hashlib.sha256(data).hexdigest()))
+    dump(
+        directory / "scores.json",
+        dict(dtype="float32", encoding="little-endian-ieee754", input_suite_sha256="engine", snapshot_sha256="s",
+             temperature=1, top_k=-1, top_p=1, producer=dict(engine="verl", pid=engine, weight_version=version),
+             rows=rows),
+    )  # fmt: skip
+    dump(
+        directory / "generated-batch.json",
+        dict(weight_version=version, engine_index=engine, engines=engines, sample_indices=local,
+             generation_source="verl.vLLMHttpServer.generate", samples=samples, request=request,
+             generation_seconds=10.0 + engine, response_tokens=2 * len(local)),
+    )  # fmt: skip
+    for name in ("rollout-ranks.json", "policy-raw-readback.json"):
+        dump(directory / name, [dict(engine=engine)])
+    (directory / "readback").mkdir()
+
+
+def test_merge_generation_restores_global_sample_order(tmp_path):
+    import hashlib
+    import struct
+
+    execute = load_execute()
+    out = tmp_path / "v0-generate"
+    dirs = [out / "engine-0", out / "engine-1"]
+    for e, d in enumerate(dirs):
+        engine_output(d, e, 2, 0, count=2, prompts=3)
+    execute.merge_generation(out, dirs)
+    batch = json.loads((out / "generated-batch.json").read_text())
+    assert [c["id"] for c in batch["samples"]] == [f"fresh-0-{j}" for j in range(6)]
+    assert batch["sample_indices"] == list(range(6)) and batch["response_tokens"] == 12
+    assert batch["generation_seconds"] == 11.0 and batch["engine_generation_seconds"] == [10.0, 11.0]
+    suite_bytes = (out / "generated-suite.json").read_bytes()
+    assert json.loads(suite_bytes)["samples"] == batch["samples"]
+    scores = json.loads((out / "scores.json").read_text())
+    assert scores["input_suite_sha256"] == hashlib.sha256(suite_bytes).hexdigest()
+    assert scores["producer"]["weight_version"] == 0 and len(scores["producer"]["merged_from"]) == 2
+    for j, row in enumerate(scores["rows"]):
+        data = (out / row["file"]).read_bytes()
+        assert row["file"] == f"sample-{j:04d}.f32" and data == struct.pack("<2f", -j, -j - 0.5)
+        assert row["sha256"] == hashlib.sha256(data).hexdigest()
+    view = execute.verification_view(out, 1)
+    assert (view / "readback").resolve() == (dirs[1] / "readback").resolve()
+    assert json.loads((view / "rollout-ranks.json").read_text()) == [dict(engine=1)]
+    assert (view / "sample-0003.f32").read_bytes() == (out / "sample-0003.f32").read_bytes()
+    assert not (view / "sample-0003.f32").is_symlink()
+
+
+def test_merge_generation_refuses_incomplete_or_foreign_engines(tmp_path):
+    execute = load_execute()
+    dirs = [tmp_path / "a/engine-0", tmp_path / "a/engine-1"]
+    engine_output(dirs[0], 0, 2, 0, count=2, prompts=3)
+    engine_output(dirs[1], 0, 2, 0, count=2, prompts=3)  # wrong engine: same samples twice
+    with pytest.raises(ValueError, match="does not belong"):
+        execute.merge_generation(tmp_path / "a", dirs)
+    dirs = [tmp_path / "b/engine-0"]
+    engine_output(dirs[0], 0, 2, 0, count=2, prompts=3)
+    batch = json.loads((dirs[0] / "generated-batch.json").read_text())
+    dump(dirs[0] / "generated-batch.json", dict(batch, engines=1))
+    with pytest.raises(ValueError, match="every requested sample"):
+        execute.merge_generation(tmp_path / "b", dirs)
+
+
+def test_verify_engines_checks_every_engine_and_one_engine_is_unchanged(monkeypatch, tmp_path):
+    execute, profile, work, run = m4h_work(tmp_path)
+    calls = []
+
+    def fake_verify(work, run, image, profile, actor, rollout, policy, out, **kw):
+        calls.append((rollout.name, kw))
+        return dict(status="PASS", rank_and_weight_readback="PASS", expected_tokens=5, compared_tokens=5,
+                    mismatch_count=0, mean_abs_diff=0.0, max_abs_diff=0.0)  # fmt: skip
+
+    monkeypatch.setattr(execute, "verify", fake_verify)
+    out = tmp_path / "fixed-actor"
+    result = execute.verify_engines(work, run, "img", profile, out, tmp_path / "rollout", "p", out)
+    assert [c[0] for c in calls] == ["engine-0", "engine-1"]
+    assert [c[1]["engine_index"] for c in calls] == [0, 1]
+    assert [c[1]["output"] for c in calls] == ["verification-engine-0.json", "verification-engine-1.json"]
+    assert result["status"] == "PASS" and result["compared_tokens"] == 10 and len(result["engines"]) == 2
+    assert json.loads((out / "verification.json").read_text()) == result
+    calls.clear()
+    n1 = load("matrix").profiles()[0]
+    execute.verify_engines(work, run, "img", n1, out, tmp_path / "rollout", "p", out, suite="s")
+    assert calls == [("rollout", dict(suite="s"))]
+
+
+def test_m4h_phase_starts_every_part_and_stops_peers_when_one_fails(monkeypatch, tmp_path):
+    import socket
+
+    execute, profile, work, run = m4h_work(tmp_path)
+    rows = m4h_rows(socket.gethostname())
+    created, started, stopped, idle = [], [], [], []
+
+    class Proc:
+        def __init__(self, code):
+            self.returncode, self.polls = None, 0
+            self.code = code
+
+        def poll(self):
+            self.polls += 1
+            if self.polls > 1:
+                self.returncode = self.code
+            return self.returncode
+
+        def wait(self):
+            self.returncode = self.code
+            return self.code
+
+    codes = iter([1, None])
+    monkeypatch.setattr(execute.subprocess, "check_output", lambda c, **k: created.append(c) or f"cid{len(created)}")
+    monkeypatch.setattr(
+        execute.subprocess, "Popen", lambda c, **k: started.append(c) or Proc(next(codes) if len(started) else 0)
+    )
+    monkeypatch.setattr(execute, "stop_owned_container", lambda cid, owner, node=None, **k: stopped.append(cid))
+    monkeypatch.setattr(execute, "wait_idle", lambda root, gpus, node=None: idle.append((node["hostname"], gpus)))
+    monkeypatch.setattr(execute, "observe", lambda *a, **k: ({}, {}))
+    monkeypatch.setattr(execute.time, "sleep", lambda s: None)
+    out = run / "M4H" / "actor"
+    out.mkdir(parents=True)
+    record = execute._launch_once(
+        work, run, rows, "img", profile, "actor-score", out, "actor", rows, list(range(8)) * 2, {},
+        29511, 0, 0, None, None, None, None, 60,
+    )  # fmt: skip
+    assert created[0][:2] == ["docker", "create"] and created[1][0] == "ssh"
+    assert started[0] == ["docker", "start", "-a", "cid1"] and remote_argv(started[1]) == ["docker", "start", "-a", "cid2"]
+    assert {h for h, _ in idle} == {rows[0]["node"], "remote-host"} and len(idle) == 4
+    assert stopped == ["cid1", "cid2"]
+    assert record["returncode"] == 1 and [c["container_id"] for c in record["containers"]] == ["cid1", "cid2"]
+    assert (out / "command-node-1.json").is_file() and (out / "driver-node-0.log").is_file()
+
+
+def test_multi_node_run_arguments_are_checked_before_any_node_is_contacted(tmp_path):
+    execute = load_execute()
+    with pytest.raises(ValueError, match="runs alone"):
+        execute.run(tmp_path, "img", list(range(8)), ["M4H", "N1"], None, None, None, nodes=["a", "b"])
+    with pytest.raises(ValueError, match="needs 2 distinct --nodes"):
+        execute.run(tmp_path, "img", list(range(8)), ["M4H"], None, None, None, nodes=["a"])
+    with pytest.raises(ValueError, match="only valid with a multi-node group"):
+        execute.run(tmp_path, "img", [0, 1], ["N1"], None, None, None, nodes=["a", "b"])
+    with pytest.raises(ValueError, match="physical pool too small"):
+        execute.run(tmp_path, "img", [0, 1, 2, 3], ["M4H"], None, None, None, nodes=["a", "b"])
+
+
+def test_node_health_receipts_qualify_each_node_for_its_share():
+    execute = load_execute()
+    profile = load("matrix").m4_half_profile()
+    execute.check_node_health_receipts([receipt(), receipt()], "img", list(range(8)), profile)
+    with pytest.raises(ValueError, match="one health receipt per node"):
+        execute.check_node_health_receipts([receipt()], "img", list(range(8)), profile)
+    with pytest.raises(ValueError, match="does not qualify"):
+        execute.check_node_health_receipts([receipt(), receipt(image_id="x")], "img", list(range(8)), profile)
