@@ -250,6 +250,12 @@ def container_base(work, run, active, image, out, *, gpu=True, extra_env=(), mod
     """`docker create` argv (run it on the GPUs' node via docker()); model_dir outside work is mounted read-only."""
     ray_logs = out / "ray-runtime"
     ray_logs.mkdir(parents=True, exist_ok=True)
+    # Compile caches live in the shared work dir. Containers on different hosts writing the same
+    # Triton cache at once can hit NFS "Stale file handle", so a multi-node row gets
+    # its own cache per host; single-node commands are unchanged.
+    cache = "/experiment/cache-N"
+    if active and "node" in active[0]:
+        cache += "/" + active[0]["node"]
     command = [
         "docker",
         "create",
@@ -274,11 +280,11 @@ def container_base(work, run, active, image, out, *, gpu=True, extra_env=(), mod
         "-e",
         "OMP_NUM_THREADS=4",
         "-e",
-        "HF_HOME=/experiment/cache-N/huggingface",
+        f"HF_HOME={cache}/huggingface",
         "-e",
-        "TRITON_CACHE_DIR=/experiment/cache-N/triton",
+        f"TRITON_CACHE_DIR={cache}/triton",
         "-e",
-        "TORCH_EXTENSIONS_DIR=/experiment/cache-N/torch_extensions",
+        f"TORCH_EXTENSIONS_DIR={cache}/torch_extensions",
     ]
     for item in extra_env:
         command += ["-e", item]
