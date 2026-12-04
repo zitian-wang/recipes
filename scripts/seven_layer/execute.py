@@ -1645,6 +1645,16 @@ def run(
                 raise
             except Exception as e:
                 summary[name].update(target_load="FAIL", target_error=str(e), target_dataset=target_dataset)
+                partial = run_root / name / target_dataset / "steps.json"
+                if partial.exists():
+                    # Updates that completed before the failure stay visible.
+                    saved = json.loads(partial.read_text())
+                    summary[name].update(
+                        target_recorded_optimizer_steps=len(saved),
+                        target_independently_audited_steps=sum(
+                            s["post_update_fresh_and_fixed_verification"] == "PASS" for s in saved
+                        ),
+                    )
                 if target_only or copy_skipped:
                     summary[name]["status"] = "FAIL"
             write(run_root / "summary.json", summary)
