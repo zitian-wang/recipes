@@ -103,6 +103,12 @@ def m4_half_profile():
         # The 43-layer acceptance load is DAPO (full-43l-no-dp README "3 effective updates" on DAPO);
         # it starts from the original policy, as after copy training.
         copy_training=False,
+        # On long sequences PP stage 0 runs out of memory:
+        # Megatron 1F1B keeps two microbatches of activations on stage 0 of PP2. The verl actor
+        # instead runs forward(i) then backward(i) on every stage, with the same per-microbatch math and
+        # gradient accumulation order (verl verl/experimental/rl_kernel/pipeline_schedule.py). Top-level,
+        # not under "actor": the actor dict is part of the phase checkpoint provenance.
+        actor_one_microbatch_in_flight=True,
     )
 
 

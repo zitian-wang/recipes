@@ -1158,6 +1158,9 @@ def test_m4_half_profile_halves_m4_1_and_stays_out_of_n1_n5():
         response_cap=m4["grpo"]["response_cap"],
     )
     assert p["peak_physical_gpus"] == 16
+    # Only M4H asks for the one-microbatch-in-flight actor schedule; N1-N5 keep Megatron 1F1B.
+    assert p["actor_one_microbatch_in_flight"] is True and "actor_one_microbatch_in_flight" not in p["actor"]
+    assert all("actor_one_microbatch_in_flight" not in q for q in matrix.profiles())
 
 
 def m4_config(layers=43):
