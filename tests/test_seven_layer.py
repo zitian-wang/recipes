@@ -1193,6 +1193,8 @@ def test_prepare_multi_node_reads_the_profile_model_config(monkeypatch, tmp_path
         (slot // 8, slot // 8, slot % 8) for slot in range(16)
     ]
     assert not (work / "evidence/planned-rank-map-N.json").exists()
+    suite = json.loads((work / "evidence/fixed-input-suite.json").read_text())
+    assert suite == matrix.fixed_suite() and len(suite["samples"]) == 19
     dump(model / "config.json", m4_config(layers=7))
     with pytest.raises(ValueError, match="layers"):
         matrix.prepare_multi_node(work)

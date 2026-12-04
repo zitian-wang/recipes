@@ -192,8 +192,10 @@ def planned_ranks(p):
 def prepare_multi_node(work):
     """Profiles, planned rank maps and CPU geometry checks of the multi-node profiles.
 
-    The geometry is read from config.json in each profile's own model directory.
+    The geometry is read from config.json in each profile's own model directory. Also writes the
+    fixed-input suite, the same token-id suite prepare() writes for N1-N5.
     """
+    write(work / "evidence" / "fixed-input-suite.json", fixed_suite())
     for p in multi_node_profiles():
         config = Path(p["model"]["directory"]) / "config.json"
         cfg = json.loads(config.read_text())
@@ -214,6 +216,38 @@ def prepare_multi_node(work):
                 status="PENDING_GPU_QUALIFICATION",
             ),
         )
+
+
+def fixed_suite():
+    """Deterministic fixed-token replay inputs; token ids only, the same for every model of the family."""
+    samples = []
+    lengths = [3, 4, 5, 127, 128, 129, 511, 512, 513, 2047, 2048, 2049, 2177]
+    for length in lengths:
+        prompt = [10 + i % 1000 for i in range(length)]
+        samples.append(
+            dict(
+                id=f"boundary-{length}",
+                batch_id=f"single-{length}",
+                prompt_ids=prompt,
+                response_ids=[42, 43, 44],
+                position_ids=list(range(length + 3)),
+                mask="full-causal-unpadded-all-response-tokens",
+            )
+        )
+    # Separate observations make AB, BA, and repetitions auditable without duplicate-rank counting.
+    for batch, order in [("AB", [127, 2177]), ("BA", [2177, 127]), ("AB-repeat", [127, 2177])]:
+        for index, length in enumerate(order):
+            samples.append(
+                dict(
+                    id=f"{batch}-{index}",
+                    batch_id=batch,
+                    prompt_ids=[10 + i % 1000 for i in range(length)],
+                    response_ids=[42, 43, 44],
+                    position_ids=list(range(length + 3)),
+                    mask="full-causal-unpadded-all-response-tokens",
+                )
+            )
+    return dict(scope="deterministic fixed-token replay inputs; not generated GRPO data", samples=samples)
 
 
 def prepare(work):
@@ -258,37 +292,7 @@ def prepare(work):
                 )
             )
     write(work / "evidence" / "planned-rank-map-N.json", planned)
-    samples = []
-    lengths = [3, 4, 5, 127, 128, 129, 511, 512, 513, 2047, 2048, 2049, 2177]
-    for length in lengths:
-        prompt = [10 + i % 1000 for i in range(length)]
-        samples.append(
-            dict(
-                id=f"boundary-{length}",
-                batch_id=f"single-{length}",
-                prompt_ids=prompt,
-                response_ids=[42, 43, 44],
-                position_ids=list(range(length + 3)),
-                mask="full-causal-unpadded-all-response-tokens",
-            )
-        )
-    # Separate observations make AB, BA, and repetitions auditable without duplicate-rank counting.
-    for batch, order in [("AB", [127, 2177]), ("BA", [2177, 127]), ("AB-repeat", [127, 2177])]:
-        for index, length in enumerate(order):
-            samples.append(
-                dict(
-                    id=f"{batch}-{index}",
-                    batch_id=batch,
-                    prompt_ids=[10 + i % 1000 for i in range(length)],
-                    response_ids=[42, 43, 44],
-                    position_ids=list(range(length + 3)),
-                    mask="full-causal-unpadded-all-response-tokens",
-                )
-            )
-    write(
-        work / "evidence" / "fixed-input-suite.json",
-        dict(scope="deterministic fixed-token replay inputs; not generated GRPO data", samples=samples),
-    )
+    write(work / "evidence" / "fixed-input-suite.json", fixed_suite())
     cfg = json.loads((work / "models/DeepSeek-V4-Flash-7L/config.json").read_text())
     checks = []
     for p in profiles():
