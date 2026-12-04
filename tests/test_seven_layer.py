@@ -1210,3 +1210,103 @@ def test_m4_half_geometry_holds_for_the_mounted_original_config():
     cfg = json.loads(config.read_text())
     matrix.check_layers(p, cfg)
     matrix.geometry(p, cfg, tensor_parallel=[1, 8])
+
+
+# ---- in-place lock of an indexed checkpoint ----
+
+
+def write_shard(path, tensors):
+    """Minimal safetensors file: 8-byte header length, JSON header, raw tensor bytes."""
+    import struct
+
+    header, data = {}, b""
+    for name, (dtype, shape, raw) in tensors.items():
+        header[name] = dict(dtype=dtype, shape=shape, data_offsets=[len(data), len(data) + len(raw)])
+        data += raw
+    header["__metadata__"] = dict(format="pt")
+    encoded = json.dumps(header).encode()
+    path.write_bytes(struct.pack("<Q", len(encoded)) + encoded + data)
+
+
+def tiny_indexed_checkpoint(root):
+    shards = {
+        "model-00001-of-00002.safetensors": {
+            "embed.weight": ("BF16", [2, 2], bytes(range(8))),
+            "layers.0.attn.wq.weight": ("F8_E4M3", [4], b"\x01\x02\x03\x04"),
+            "layers.0.attn.wq.scale": ("F32", [1], b"\x00\x00\x80\x3f"),
+        },
+        "model-00002-of-00002.safetensors": {
+            "layers.1.ffn.gate.bias": ("F32", [2], b"\x00" * 8),
+            "mtp.0.norm.weight": ("BF16", [2], b"\x05\x06\x07\x08"),
+            "head.weight": ("BF16", [2], b"\x09\x0a\x0b\x0c"),
+        },
+    }
+    weight_map = {}
+    for shard, tensors in shards.items():
+        write_shard(root / shard, tensors)
+        weight_map.update({name: shard for name in tensors})
+    dump(root / "model.safetensors.index.json", dict(metadata=dict(total_size=0), weight_map=weight_map))
+    dump(root / "config.json", dict(num_hidden_layers=2))
+    for name in ("tokenizer.json", "tokenizer_config.json"):
+        dump(root / name, {})
+    return shards
+
+
+def test_lock_of_an_indexed_checkpoint_hashes_tensors_in_place(tmp_path):
+    import hashlib
+    import subprocess
+
+    lock_checkpoint = load("lock_checkpoint")
+    model = tmp_path / "model"
+    model.mkdir()
+    shards = tiny_indexed_checkpoint(model)
+    before = {p.name: p.read_bytes() for p in model.iterdir()}
+    out = tmp_path / "work/models/original/checkpoint.lock.json"
+    lock = lock_checkpoint.lock(model, out, workers=2)
+    assert json.loads(out.read_text()) == lock
+    assert {p.name: p.read_bytes() for p in model.iterdir()} == before  # nothing written next to the weights
+    expected = {
+        name: (dtype, shape, raw)
+        for tensors in shards.values()
+        for name, (dtype, shape, raw) in tensors.items()
+        if not name.startswith("mtp.")
+    }
+    assert set(lock["tensors"]) == set(expected) and lock["excluded_mtp_tensors"] == 1
+    for name, (dtype, shape, raw) in expected.items():
+        entry = lock["tensors"][name]
+        assert (entry["dtype"], entry["shape"], entry["sha256"]) == (
+            dtype,
+            shape,
+            hashlib.sha256(raw).hexdigest(),
+        )
+        source = (model / entry["source_shard"]).read_bytes()
+        assert source[entry["source_absolute_offset"] :][: entry["bytes"]] == raw
+    assert lock["tensors"]["layers.0.attn.wq.weight"]["trainable_candidate"] is False
+    assert lock["tensors"]["layers.0.attn.wq.scale"]["trainable_candidate"] is False
+    assert lock["tensors"]["embed.weight"]["trainable_candidate"] is True
+    # The documented shell recipe gives the same snapshot identity.
+    listing = subprocess.run(
+        "LC_ALL=C sha256sum model.safetensors.index.json model-*.safetensors | LC_ALL=C sort -k2 | sha256sum",
+        shell=True, cwd=model, capture_output=True, text=True, check=True,
+    ).stdout.split()[0]  # fmt: skip
+    assert lock["safetensors_sha256"] == listing
+    assert lock["shards"]["model-00002-of-00002.safetensors"]["sha256"] == hashlib.sha256(
+        before["model-00002-of-00002.safetensors"]
+    ).hexdigest()
+    with pytest.raises(FileExistsError):
+        lock_checkpoint.lock(model, out)
+
+
+def test_lock_refuses_an_index_that_disagrees_with_the_shards(tmp_path):
+    lock_checkpoint = load("lock_checkpoint")
+    model = tmp_path / "model"
+    model.mkdir()
+    tiny_indexed_checkpoint(model)
+    index = json.loads((model / "model.safetensors.index.json").read_text())
+    index["weight_map"]["head.weight"] = "model-00001-of-00002.safetensors"
+    dump(model / "model.safetensors.index.json", index)
+    with pytest.raises(ValueError, match="header and index disagree"):
+        lock_checkpoint.lock(model, tmp_path / "lock.json")
+    dump(model / "config.json", dict(num_hidden_layers=3))
+    with pytest.raises(ValueError, match="num_hidden_layers"):
+        lock_checkpoint.lock(model, tmp_path / "lock.json")
