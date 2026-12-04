@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from statistics import mean
 
-from matrix import profiles
+from matrix import multi_node_profiles, profiles
 
 NA = "N/A"
 
@@ -18,9 +18,11 @@ def read(path, default=None):
 
 def summarize(root):
     summary = read(root / "summary.json", {})
+    # A multi-node group gets rows only in runs whose summary names it; N1-N5 rows are always listed.
+    listed = profiles() + [p for p in multi_node_profiles() if p["id"] in summary]
     tables = {}
     fixed_rows = []
-    for profile in profiles():
+    for profile in listed:
         name = profile["id"]
         evidence = read(root / name / "fixed-rollout/verification.json", {})
         state = summary.get(name, {})
@@ -49,10 +51,10 @@ def summarize(root):
         writer.writeheader()
         writer.writerows(fixed_rows)
     # lcc/lccsmoke only when some group has that directory (default dapo-only runs keep their exact tables)
-    extra = [d for d in ("lcc", "lccsmoke") if any((root / p["id"] / d).is_dir() for p in profiles())]
+    extra = [d for d in ("lcc", "lccsmoke") if any((root / p["id"] / d).is_dir() for p in listed)]
     for dataset in ["copy", "dapo", *extra]:
         rows = []
-        for p in profiles():
+        for p in listed:
             name = p["id"]
             base = root / name / dataset
             steps = read(base / "steps.json", [])

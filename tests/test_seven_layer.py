@@ -1613,3 +1613,15 @@ def test_node_health_receipts_qualify_each_node_for_its_share():
         execute.check_node_health_receipts([receipt()], "img", list(range(8)), profile)
     with pytest.raises(ValueError, match="does not qualify"):
         execute.check_node_health_receipts([receipt(), receipt(image_id="x")], "img", list(range(8)), profile)
+
+
+def test_summary_lists_a_multi_node_group_only_when_the_run_has_it(tmp_path):
+    report = load("matrix_report")
+    dump(tmp_path / "n/summary.json", {"N1": dict(status="NOT_RUN")})
+    dump(tmp_path / "m/summary.json", {"M4H": dict(status="RUNNING", fixed_weight="RUNNING")})
+    groups = {}
+    for name in ("n", "m"):
+        report.summarize(tmp_path / name)
+        groups[name] = (tmp_path / name / "metrics-fixed.csv").read_text().splitlines()
+    assert [line.split(",")[0] for line in groups["n"][1:]] == ["N1", "N2", "N3", "N4", "N5"]
+    assert [line.split(",")[0] for line in groups["m"][1:]] == ["N1", "N2", "N3", "N4", "N5", "M4H"]
