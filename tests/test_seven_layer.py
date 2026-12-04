@@ -1033,3 +1033,94 @@ def test_qualify_pool_runs_per_card_and_pool_wide_communication(monkeypatch, tmp
     for bad in ([4], [4, 4, 5], [4, 9]):
         with pytest.raises(ValueError, match="qualification pool"):
             qualify.qualify(tmp_path, lock, policy, gpus=bad)
+
+
+# ---- single-node (N1-N5) container commands must stay byte-identical ----
+
+
+class FakeProc:
+    returncode = 0
+
+    def poll(self):
+        return 0
+
+    def wait(self):
+        return 0
+
+
+def single_node_commands(monkeypatch, tmp_path):
+    """Every docker command the executor builds for N1-N5 phases and verifiers, with tmp_path elided."""
+    import os
+    import types
+
+    execute = load_execute()
+    for name in ("RLK_TRACE_AUDIT_PATTERN", "RLK_ROUTED_ROWS_DUMP_DIR", "RLK_ROUTED_ROWS_DUMP_M"):
+        monkeypatch.delenv(name, raising=False)
+    real_stat = os.stat
+    monkeypatch.setattr(
+        execute.os,
+        "stat",
+        lambda p, *a, **k: types.SimpleNamespace(st_gid=44 if p == "/dev/kfd" else 109)
+        if str(p).startswith("/dev/")
+        else real_stat(p, *a, **k),
+    )
+    commands = []
+
+    def check_output(command, **kw):
+        commands.append(list(command))
+        return "cid\n"
+
+    def popen(command, **kw):
+        commands.append(list(command))
+        return FakeProc()
+
+    def run(command, **kw):
+        commands.append(list(command))
+        (verify_out / "verification.json").write_text(json.dumps(dict(status="PASS")))
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(execute.subprocess, "check_output", check_output)
+    monkeypatch.setattr(execute.subprocess, "Popen", popen)
+    monkeypatch.setattr(execute.subprocess, "run", run)
+    monkeypatch.setattr(execute, "wait_idle", lambda *a, **k: None)
+    monkeypatch.setattr(execute, "free_loopback_port", lambda: 29500)
+    work = tmp_path / "work"
+    run_root = work / "runs-N" / "run-a"
+    dump(work / "models/DeepSeek-V4-Flash-7L/checkpoint.lock.json", dict(safetensors_sha256="snap"))
+    rows = [
+        dict(
+            physical_gpu=g,
+            pci_bus_id=f"0000:{g:02x}:00.0",
+            render_node=f"/dev/dri/renderD{128 + 8 * g}",
+            kfd_gpu_id=1000 + g,
+        )
+        for g in range(8)
+    ]
+    for profile in load("matrix").profiles():
+        base = run_root / profile["id"]
+        policy, batch = base / "policy-v0.pt", base / "request.json"
+        for action, kw in [
+            ("actor-score", {}),
+            ("rollout-score", dict(policy=policy)),
+            ("rollout-generate", dict(version=1, policy=policy, batch=batch)),
+            ("actor-update", dict(version=1, batch=batch, resume=base / "ck0", checkpoint=base / "ck1")),
+            ("actor-audit", dict(version=1, resume=base / "ck1", batch=batch)),
+        ]:
+            execute.launch(work, run_root, rows, "img", profile, action, base / action, **kw)
+        verify_out = base / "verify"
+        verify_out.mkdir()
+        execute.verify(work, run_root, "img", profile, base / "a", base / "r", policy, verify_out)
+        execute.verify(
+            work, run_root, "img", profile, base / "a", base / "r", policy, verify_out, suite=batch
+        )
+    return json.loads(json.dumps(commands).replace(str(tmp_path), "<tmp>"))
+
+
+def test_single_node_commands_are_unchanged(monkeypatch, tmp_path):
+    import hashlib
+
+    commands = single_node_commands(monkeypatch, tmp_path)
+    assert len(commands) == 5 * (5 * 2 + 2 * 2)
+    # sha256 of the same commands built by recipes main 304201d (before multi-node support).
+    digest = hashlib.sha256(json.dumps(commands).encode()).hexdigest()
+    assert digest == "a0afaa82d317d99be15f4921514f3207b3a7d32f245b81cebe7f7aa43d1125ab"
