@@ -320,7 +320,19 @@ def container_base(work, run, active, image, out, *, gpu=True, extra_env=(), mod
         command += ["-e", "HIP_VISIBLE_DEVICES=", "-e", "CUDA_VISIBLE_DEVICES="]
     for override in SOURCE_OVERRIDES:
         command += ["--mount", f"type=bind,source={override['path']},target=/opt/dsv4/{override['name']},readonly"]
-    return command + ["--entrypoint", "/opt/dsv4-venv/bin/python", image]
+    return command + ["--entrypoint", "/opt/dsv4-venv/bin/python", node_image(image, active)]
+
+
+def node_image(image, active=()):
+    """The image ID for a container: one ID for a single-node run, else the ID of the rows' node.
+
+    A multi-node run passes {hostname: image ID}: images are built on each node and their IDs differ
+    (docker save exports no layers on these daemons), so each node runs its own equivalent build.
+    Containers without GPU rows (verifiers) run on this host.
+    """
+    if not isinstance(image, dict):
+        return image
+    return image[active[0]["node"] if active else socket.gethostname()]
 
 
 # Development only: replace the image's RL-Kernel / verl checkout with a clean local git checkout,
@@ -1292,24 +1304,68 @@ def check_health_receipt(health, image, gpus, profiles_to_run):
         )
 
 
-def check_node_health_receipts(receipts, image, gpus, profile):
-    """One receipt per node, each qualifying that node's GPUs for the profile's per-node share.
+def check_node_health_receipts(receipts, images, gpus, profile):
+    """One receipt per node, each qualifying that node's GPUs and image for the profile's per-node share.
 
     These receipts qualify each node's own GPUs and intra-node RCCL only; nothing here qualifies
     communication across nodes.
     """
-    if len(receipts) != node_count(profile):
-        raise ValueError(f"{profile['id']} needs one health receipt per node, in node order")
+    if len(receipts) != node_count(profile) or len(images) != node_count(profile):
+        raise ValueError(f"{profile['id']} needs one health receipt and one image per node, in node order")
     share = dict(profile, peak_physical_gpus=-(-profile["peak_physical_gpus"] // node_count(profile)))
-    for health in receipts:
+    for health, image in zip(receipts, images):
         check_health_receipt(health, image, gpus, [share])
+
+
+# Image label holding the recipes commit (seven-layer Dockerfile: org.opencontainers.image.revision=RECIPE_COMMIT).
+REVISION_LABEL = "org.opencontainers.image.revision"
+
+
+def source_identity(runtime):
+    """What an image was built from, as its runtime lock records it.
+
+    build.py writes recipe_commit (the recipes HEAD it built) and sources (sources.lock.json), and passes
+    BASE_IMAGE=sources.base_image.reference, RLK_SHA/RLK_TREE=sources.kernel.commit/tree and
+    VERL_SHA/VERL_TREE=sources.verl.commit/tree to the Dockerfile, which checks out exactly those
+    commits and trees. The N1-N5 prepare script adds gpu_arch to the final lock.
+    """
+    sources = runtime["sources"]
+    return dict(
+        recipe_commit=runtime["recipe_commit"],
+        base_image=sources["base_image"]["reference"],
+        rl_kernel=dict(commit=sources["kernel"]["commit"], tree=sources["kernel"]["tree"]),
+        verl=dict(commit=sources["verl"]["commit"], tree=sources["verl"]["tree"]),
+        gpu_arch=runtime.get("gpu_arch"),
+    )
+
+
+def check_node_images(hosts, images, runtimes, inspect):
+    """Each node's image ID is present there, matches its runtime lock and label; all share one source identity.
+
+    `inspect(host, image, format)` runs `docker image inspect --format=<format> <image>` on that host.
+    """
+    if not len(hosts) == len(images) == len(runtimes):
+        raise ValueError("give one --image and one --runtime-lock per node, in --nodes order")
+    identities = []
+    for host, image, runtime in zip(hosts, images, runtimes):
+        if runtime["image_id"] != image:
+            raise ValueError(f"runtime lock of {host['name']} names image {runtime['image_id']}, not {image}")
+        if inspect(host, image, "{{.Id}}") != image:
+            raise ValueError(f"image {image} is not present on {host['name']}")
+        label = inspect(host, image, '{{index .Config.Labels "' + REVISION_LABEL + '"}}')
+        if label != runtime["recipe_commit"]:
+            raise ValueError(f"image on {host['name']} was built from recipes {label}, its lock says otherwise")
+        identities.append(source_identity(runtime))
+    if any(identity != identities[0] for identity in identities):
+        raise ValueError(f"node images differ in source identity: {identities}")
+    return identities[0]
 
 
 def run(
     work, image, gpus, groups, runtime_lock, shared_policy, health_receipt, fixed_actor=None,
     *, target_only=False, correctness_run=None, resume_target=None, target_dataset="dapo", nodes=None,
 ):  # fmt: skip
-    """health_receipt: one path; for a multi-node group, a list with one path per node (`nodes` order)."""
+    """image, runtime_lock, health_receipt: one each; for a multi-node group, lists in `nodes` order."""
     targets = {p["id"]: p for p in all_profiles()}
     if not groups or len(set(groups)) != len(groups) or set(groups) - set(targets):
         raise ValueError("select unique groups from N1..N5")
@@ -1331,6 +1387,8 @@ def run(
         raise ValueError("--correctness-run is only valid with --target-only")
     if resume_target and not target_only:
         raise ValueError("--resume-target is only valid with --target-only")
+    if multi and target_only:
+        raise ValueError("--target-only is not supported for a multi-node group")
     correctness_from, resume_root = {}, None
     if target_only:
         if not runtime_lock:
@@ -1349,12 +1407,14 @@ def run(
     runs.mkdir(exist_ok=True)
     hosts = identify_nodes(nodes) if multi else None
     if multi:
-        for host in hosts:
-            found = subprocess.check_output(
-                docker(host, "image", "inspect", "--format={{.Id}}", image), text=True
-            ).strip()
-            if found != image:
-                raise ValueError(f"image on {host['name']} is {found}, not {image}")
+        images, runtimes = list(image), [json.loads(Path(path).read_text()) for path in runtime_lock]
+
+        def inspect(host, image_id, fmt):
+            argv = docker(host, "image", "inspect", "--format=" + fmt, image_id)
+            return subprocess.check_output(argv, text=True).strip()
+
+        identity = check_node_images(hosts, images, runtimes, inspect)
+        image = {host["hostname"]: image_id for host, image_id in zip(hosts, images)}
     with contextlib.ExitStack() as locks:
         if multi:
             gpu_locks = [n for host in hosts for n in acquire_gpu_locks(work, gpus, locks, node=host["hostname"])]
@@ -1368,7 +1428,7 @@ def run(
             raise ValueError("single-GPU health and eight-GPU communication receipt required")
         if multi:
             receipts = [json.loads(Path(path).read_text()) for path in health_receipt]
-            check_node_health_receipts(receipts, image, gpus, multi[0])
+            check_node_health_receipts(receipts, images, gpus, multi[0])
         else:
             receipts = [json.loads(health_receipt.read_text())]
             check_health_receipt(receipts[0], image, gpus, primary)
@@ -1387,10 +1447,18 @@ def run(
             write(run_root / "health-receipt.json", health)
         rows = allocate_nodes(hosts, gpus) if multi else allocation(gpus)
         write(run_root / "allocation.json", rows)
-        runtime = json.loads(runtime_lock.read_text())
-        if runtime["image_id"] != image:
-            raise ValueError("runtime image lock differs")
-        write(run_root / "provenance.json", build_provenance(image, runtime))
+        if multi:
+            provenance = dict(
+                build_provenance(image, runtimes[0]),
+                source_identity=identity,
+                node_runtime_locks={h["hostname"]: str(Path(p).resolve()) for h, p in zip(hosts, runtime_lock)},
+            )
+            write(run_root / "provenance.json", provenance)
+        else:
+            runtime = json.loads(runtime_lock.read_text())
+            if runtime["image_id"] != image:
+                raise ValueError("runtime image lock differs")
+            write(run_root / "provenance.json", build_provenance(image, runtime))
         summary = {
             p["id"]: dict(status="NOT_RUN", fixed_weight="NOT_RUN", updates=0, target_load="NOT_RUN")
             for p in (multi or profiles())
@@ -1557,10 +1625,10 @@ def run(
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--work", type=Path, required=True)
-    ap.add_argument("--image", required=True)
+    ap.add_argument("--image", nargs="+", required=True, help="one image ID per node of a multi-node group")
     ap.add_argument("--gpus", nargs="+", type=int, required=True)
     ap.add_argument("--groups", nargs="+", choices=[p["id"] for p in all_profiles()], required=True)
-    ap.add_argument("--runtime-lock", type=Path, required=True)
+    ap.add_argument("--runtime-lock", type=Path, nargs="+", required=True, help="one per node of a multi-node group")
     ap.add_argument("--resource-policy", type=Path)
     ap.add_argument(
         "--health-receipt", type=Path, nargs="+", required=True, help="one per node of a multi-node group"
@@ -1599,17 +1667,19 @@ def main():
         ap.error("--target-only requires --correctness-run")
     if (args.correctness_run or args.resume_target) and not args.target_only:
         ap.error("--correctness-run/--resume-target require --target-only")
-    if not args.nodes and len(args.health_receipt) != 1:
-        ap.error("several --health-receipt paths need --nodes")
+    counts = {len(args.image), len(args.runtime_lock), len(args.health_receipt)}
+    if counts != {len(args.nodes) if args.nodes else 1}:
+        ap.error("give one --image, --runtime-lock and --health-receipt, or one of each per --nodes entry")
     SOURCE_OVERRIDES[:] = [source_override(spec) for spec in args.source_override]
+    single = not args.nodes
     run(
         args.work.resolve(),
-        args.image,
+        args.image[0] if single else args.image,
         args.gpus,
         args.groups,
-        args.runtime_lock.resolve(),
+        args.runtime_lock[0].resolve() if single else [p.resolve() for p in args.runtime_lock],
         args.resource_policy,
-        args.health_receipt if args.nodes else args.health_receipt[0],
+        args.health_receipt[0] if single else args.health_receipt,
         args.fixed_actor,
         target_only=args.target_only,
         correctness_run=args.correctness_run,

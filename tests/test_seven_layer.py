@@ -1608,11 +1608,74 @@ def test_multi_node_run_arguments_are_checked_before_any_node_is_contacted(tmp_p
 def test_node_health_receipts_qualify_each_node_for_its_share():
     execute = load_execute()
     profile = load("matrix").m4_half_profile()
-    execute.check_node_health_receipts([receipt(), receipt()], "img", list(range(8)), profile)
-    with pytest.raises(ValueError, match="one health receipt per node"):
-        execute.check_node_health_receipts([receipt()], "img", list(range(8)), profile)
+    gpus = list(range(8))
+    execute.check_node_health_receipts([receipt(), receipt(image_id="img2")], ["img", "img2"], gpus, profile)
+    with pytest.raises(ValueError, match="one health receipt and one image per node"):
+        execute.check_node_health_receipts([receipt()], ["img"], gpus, profile)
     with pytest.raises(ValueError, match="does not qualify"):
-        execute.check_node_health_receipts([receipt(), receipt(image_id="x")], "img", list(range(8)), profile)
+        execute.check_node_health_receipts([receipt(), receipt()], ["img", "img2"], gpus, profile)
+
+
+def runtime_lock_of(image_id, recipe="r" * 40, rlk=("k" * 40, "t" * 40), arch="gfx942"):
+    """Shape of a build.py runtime lock (+ gpu_arch from the N1-N5 prepare script)."""
+    return dict(
+        image_id=image_id,
+        recipe_commit=recipe,
+        gpu_arch=arch,
+        sources=dict(
+            base_image=dict(reference="vensenmu/rl-kernel@sha256:" + "f" * 64),
+            kernel=dict(commit=rlk[0], tree=rlk[1]),
+            verl=dict(commit="v" * 40, tree="w" * 40),
+        ),
+    )
+
+
+def test_node_images_differ_by_id_but_must_share_source_identity():
+    execute = load_execute()
+    hosts = [dict(name="host07", hostname="a"), dict(name="host08", hostname="b")]
+    present = {("a", "sha256:1"): "r" * 40, ("b", "sha256:2"): "r" * 40}
+    seen = []
+
+    def inspect(host, image, fmt):
+        seen.append((host["name"], image, fmt))
+        label = present.get((host["hostname"], image))
+        if label is None:
+            return ""
+        return image if fmt == "{{.Id}}" else label
+
+    locks = [runtime_lock_of("sha256:1"), runtime_lock_of("sha256:2")]
+    identity = execute.check_node_images(hosts, ["sha256:1", "sha256:2"], locks, inspect)
+    assert identity["rl_kernel"] == dict(commit="k" * 40, tree="t" * 40) and identity["recipe_commit"] == "r" * 40
+    assert [s[:2] for s in seen] == [("host07", "sha256:1")] * 2 + [("host08", "sha256:2")] * 2
+    assert seen[1][2] == '{{index .Config.Labels "org.opencontainers.image.revision"}}'
+    with pytest.raises(ValueError, match="source identity"):
+        execute.check_node_images(
+            hosts, ["sha256:1", "sha256:2"], [locks[0], runtime_lock_of("sha256:2", rlk=("x" * 40, "t" * 40))], inspect
+        )
+    with pytest.raises(ValueError, match="not present on host08"):
+        execute.check_node_images(hosts, ["sha256:1", "sha256:1"], [locks[0], runtime_lock_of("sha256:1")], inspect)
+    with pytest.raises(ValueError, match="names image"):
+        execute.check_node_images(hosts, ["sha256:1", "sha256:2"], [locks[0], locks[0]], inspect)
+    present[("b", "sha256:2")] = "q" * 40
+    with pytest.raises(ValueError, match="built from recipes"):
+        execute.check_node_images(hosts, ["sha256:1", "sha256:2"], locks, inspect)
+
+
+def test_each_node_runs_its_own_image_and_verifiers_use_this_hosts(tmp_path):
+    import socket
+
+    execute, profile, work, run = m4h_work(tmp_path)
+    rows = m4h_rows(socket.gethostname())
+    images = {socket.gethostname(): "sha256:local", "remote-host": "sha256:remote"}
+    parts = execute.phase_parts(work, run, rows, images, profile, "actor-score", run / "a", "actor", port=1)
+    assert parts[0]["command"][parts[0]["command"].index("--entrypoint") + 2] == "sha256:local"
+    remote = remote_argv(parts[1]["command"])
+    assert remote[remote.index("--entrypoint") + 2] == "sha256:remote"
+    out = run / "v"
+    out.mkdir(parents=True)
+    verifier = execute.container_base(work, run, [], images, out, gpu=False)
+    assert verifier[-1] == "sha256:local"
+    assert execute.container_base(work, run, [], "img", out, gpu=False)[-1] == "img"
 
 
 def test_summary_lists_a_multi_node_group_only_when_the_run_has_it(tmp_path):
@@ -1656,3 +1719,18 @@ def test_source_override_mounts_a_clean_checkout_and_is_recorded(tmp_path):
         execute.source_override(f"RL-Kernel={repo}")
     with pytest.raises(ValueError, match="expects"):
         execute.source_override(f"vllm={repo}")
+
+
+def test_cli_takes_one_image_lock_and_receipt_per_node(monkeypatch, tmp_path):
+    execute = load_execute()
+    seen = {}
+    monkeypatch.setattr(execute, "run", lambda *a, **kw: seen.update(args=a, kw=kw))
+    base = ["x", "--work", str(tmp_path), "--gpus", *map(str, range(8)), "--groups", "M4H"]
+    two = ["--image", "i0", "i1", "--runtime-lock", "l0", "l1", "--health-receipt", "h0", "h1"]
+    monkeypatch.setattr("sys.argv", base + two + ["--nodes", "host07", "host08"])
+    execute.main()
+    assert seen["args"][1] == ["i0", "i1"] and [p.name for p in seen["args"][4]] == ["l0", "l1"]
+    assert seen["args"][6] == [Path("h0"), Path("h1")] and seen["kw"]["nodes"] == ["host07", "host08"]
+    monkeypatch.setattr("sys.argv", base + two)
+    with pytest.raises(SystemExit):
+        execute.main()
