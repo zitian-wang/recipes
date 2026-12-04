@@ -820,7 +820,8 @@ def verify_engines(work, run, image, profile, actor, rollout, policy, out, *, su
     Engine e's evidence is rollout/engine-e. For a merged generation (merged=True) the actor scored the
     merged suite, so engine e is checked through rollout/verify-engine-e: its own placement and weight
     readback with the merged scores (verification_view). verification.json then holds every engine's
-    result; token counts are summed over engines.
+    result. Fixed-suite token counts are summed over engines (each engine scored the whole suite);
+    merged-generation views all compare the same merged suite, so its tokens are counted once.
     """
     engines = engine_count(profile)
     if engines == 1:
@@ -834,13 +835,31 @@ def verify_engines(work, run, image, profile, actor, rollout, policy, out, *, su
                 output=f"verification-engine-{e}.json",
             )  # fmt: skip
         )
-    combined = combine_verifications(results)
+    combined = combine_verifications(results, merged=merged)
     write(out / "verification.json", combined)
     return combined
 
 
-def combine_verifications(results):
+def combine_verifications(results, *, merged=False):
     status = "PASS" if all(r["status"] == "PASS" for r in results) else "FAIL"
+    if merged:
+        # Every view compared the same merged suite (one sample set, each sample scored by the engine
+        # that generated it); summing would count each token once per engine.
+        counts = {(r["expected_tokens"], r["compared_tokens"], r["mismatch_count"]) for r in results}
+        if len(counts) != 1:
+            raise RuntimeError(f"merged-suite verification views disagree: {sorted(counts)}")
+        (expected, compared, mismatches), = counts
+        return dict(
+            status=status,
+            scope="merged generation: each engine's placement and readback verified; the merged suite's tokens counted once",
+            rank_and_weight_readback="PASS" if all(r.get("rank_and_weight_readback") == "PASS" for r in results) else "FAIL",
+            expected_tokens=expected,
+            compared_tokens=compared,
+            mismatch_count=mismatches,
+            mean_abs_diff=max(r["mean_abs_diff"] for r in results),
+            max_abs_diff=max(r["max_abs_diff"] for r in results),
+            engines=results,
+        )
     return dict(
         status=status,
         scope="every rollout engine verified separately; token counts summed over engines",

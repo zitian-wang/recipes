@@ -1829,3 +1829,15 @@ def test_cli_takes_one_image_lock_and_receipt_per_node(monkeypatch, tmp_path):
     monkeypatch.setattr("sys.argv", base + two)
     with pytest.raises(SystemExit):
         execute.main()
+
+
+def test_merged_generation_views_count_the_suite_once():
+    execute = load_execute()
+    view = dict(status="PASS", rank_and_weight_readback="PASS", expected_tokens=105239,
+                compared_tokens=105239, mismatch_count=0, mean_abs_diff=0.0, max_abs_diff=0.0)
+    merged = execute.combine_verifications([dict(view), dict(view)], merged=True)
+    assert (merged["compared_tokens"], merged["mismatch_count"]) == (105239, 0)
+    fixed = execute.combine_verifications([dict(view, compared_tokens=57, expected_tokens=57)] * 2)
+    assert fixed["compared_tokens"] == 114
+    with pytest.raises(RuntimeError, match="disagree"):
+        execute.combine_verifications([dict(view), dict(view, compared_tokens=1)], merged=True)
