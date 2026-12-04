@@ -1625,3 +1625,34 @@ def test_summary_lists_a_multi_node_group_only_when_the_run_has_it(tmp_path):
         groups[name] = (tmp_path / name / "metrics-fixed.csv").read_text().splitlines()
     assert [line.split(",")[0] for line in groups["n"][1:]] == ["N1", "N2", "N3", "N4", "N5"]
     assert [line.split(",")[0] for line in groups["m"][1:]] == ["N1", "N2", "N3", "N4", "N5", "M4H"]
+
+
+def test_source_override_mounts_a_clean_checkout_and_is_recorded(tmp_path):
+    import subprocess
+
+    execute = load_execute()
+    repo = tmp_path / "rlk"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "a.py").write_text("x = 1\n")
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run([*git, "add", "a.py"], check=True)
+    subprocess.run([*git, "commit", "-qm", "c"], check=True)
+    override = execute.source_override(f"RL-Kernel={repo}")
+    assert override["name"] == "RL-Kernel" and len(override["commit"]) == 40 and len(override["tree"]) == 40
+    work, run, out = tmp_path / "w", tmp_path / "w" / "r", tmp_path / "w" / "r" / "o"
+    out.mkdir(parents=True)
+    before = execute.container_base(work, run, [], "image", out, gpu=False)
+    execute.SOURCE_OVERRIDES[:] = [override]
+    try:
+        after = execute.container_base(work, run, [], "image", out, gpu=False)
+        assert execute.build_provenance("image", dict(sources={}))["source_overrides"] == [override]
+    finally:
+        execute.SOURCE_OVERRIDES[:] = []
+    mount = f"type=bind,source={repo.resolve()},target=/opt/dsv4/RL-Kernel,readonly"
+    assert after[: len(before) - 3] == before[:-3] and mount in after and mount not in before
+    (repo / "a.py").write_text("x = 2\n")
+    with pytest.raises(ValueError, match="uncommitted"):
+        execute.source_override(f"RL-Kernel={repo}")
+    with pytest.raises(ValueError, match="expects"):
+        execute.source_override(f"vllm={repo}")

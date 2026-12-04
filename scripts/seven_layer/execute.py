@@ -318,7 +318,29 @@ def container_base(work, run, active, image, out, *, gpu=True, extra_env=(), mod
             command += ["--group-add", str(gid)]
     else:
         command += ["-e", "HIP_VISIBLE_DEVICES=", "-e", "CUDA_VISIBLE_DEVICES="]
+    for override in SOURCE_OVERRIDES:
+        command += ["--mount", f"type=bind,source={override['path']},target=/opt/dsv4/{override['name']},readonly"]
     return command + ["--entrypoint", "/opt/dsv4-venv/bin/python", image]
+
+
+# Development only: replace the image's RL-Kernel / verl checkout with a clean local git checkout,
+# mounted read-only at the same path. Every override is recorded in provenance.json with its commit
+# and tree, so results name the code that actually ran.
+SOURCE_OVERRIDES = []
+
+
+def source_override(spec):
+    name, _, path = spec.partition("=")
+    if name not in ("RL-Kernel", "verl") or not path:
+        raise ValueError("--source-override expects RL-Kernel=<path> or verl=<path>")
+    path = Path(path).resolve()
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(path), *args], text=True).strip()
+
+    if git("status", "--porcelain", "--untracked-files=no"):
+        raise ValueError(f"source override {path} has uncommitted changes")
+    return dict(name=name, path=str(path), commit=git("rev-parse", "HEAD"), tree=git("rev-parse", "HEAD^{tree}"))
 
 
 def mapped(work, path):
@@ -1200,6 +1222,7 @@ def build_provenance(image, runtime):
         image_id=image,
         sources=runtime["sources"],
         trace_audit_pattern=os.environ.get("RLK_TRACE_AUDIT_PATTERN"),
+        source_overrides=list(SOURCE_OVERRIDES),
     )
 
 
@@ -1545,6 +1568,12 @@ def main():
     ap.add_argument("--nodes", nargs="+", help="ssh aliases of a multi-node group's nodes; the first is this host")
     ap.add_argument("--fixed-actor", type=Path)
     ap.add_argument(
+        "--source-override",
+        action="append",
+        default=[],
+        help="development: RL-Kernel=<clean git checkout> or verl=<...>, mounted over the image copy",
+    )
+    ap.add_argument(
         "--target-only",
         action="store_true",
         help="skip copy-task training; run fixed-weight + the target dataset only",
@@ -1572,6 +1601,7 @@ def main():
         ap.error("--correctness-run/--resume-target require --target-only")
     if not args.nodes and len(args.health_receipt) != 1:
         ap.error("several --health-receipt paths need --nodes")
+    SOURCE_OVERRIDES[:] = [source_override(spec) for spec in args.source_override]
     run(
         args.work.resolve(),
         args.image,
