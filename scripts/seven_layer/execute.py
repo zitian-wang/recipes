@@ -320,6 +320,10 @@ def container_base(work, run, active, image, out, *, gpu=True, extra_env=(), mod
         command += ["-e", "HIP_VISIBLE_DEVICES=", "-e", "CUDA_VISIBLE_DEVICES="]
     for override in SOURCE_OVERRIDES:
         command += ["--mount", f"type=bind,source={override['path']},target=/opt/dsv4/{override['name']},readonly"]
+    if SOURCE_OVERRIDES:
+        # The runtime records each checkout's commit with git (verl rl_kernel/runtime.py process_identity);
+        # the mounted checkout is owned by the host user, not the container's root.
+        command += ["-e", "GIT_CONFIG_COUNT=1", "-e", "GIT_CONFIG_KEY_0=safe.directory", "-e", "GIT_CONFIG_VALUE_0=*"]
     return command + ["--entrypoint", "/opt/dsv4-venv/bin/python", node_image(image, active)]
 
 
@@ -350,6 +354,8 @@ def source_override(spec):
     def git(*args):
         return subprocess.check_output(["git", "-C", str(path), *args], text=True).strip()
 
+    if not (path / ".git").is_dir():
+        raise ValueError(f"source override {path} must be a standalone clone (its .git is mounted with it)")
     if git("status", "--porcelain", "--untracked-files=no"):
         raise ValueError(f"source override {path} has uncommitted changes")
     return dict(name=name, path=str(path), commit=git("rev-parse", "HEAD"), tree=git("rev-parse", "HEAD^{tree}"))
