@@ -1161,6 +1161,9 @@ def test_m4_half_profile_halves_m4_1_and_stays_out_of_n1_n5():
     # Only M4H asks for the one-microbatch-in-flight actor schedule; N1-N5 keep Megatron 1F1B.
     assert p["actor_one_microbatch_in_flight"] is True and "actor_one_microbatch_in_flight" not in p["actor"]
     assert all("actor_one_microbatch_in_flight" not in q for q in matrix.profiles())
+    # Only M4H leaves the frozen original tensors out of its phase checkpoints; N1-N5 save them.
+    assert p["actor_checkpoint_omit_frozen"] is True and "actor_checkpoint_omit_frozen" not in p["actor"]
+    assert all("actor_checkpoint_omit_frozen" not in q for q in matrix.profiles())
 
 
 def m4_config(layers=43):
@@ -1397,6 +1400,29 @@ def test_m4h_actor_has_one_container_per_node_with_a_two_node_rendezvous(tmp_pat
         assert command[command.index("--snapshot-sha256") + 1] == "snap43"
         assert command[command.index("--profile") + 1] == "/experiment/profiles/M4H.json"
         assert "--engine-index" not in command
+
+
+@pytest.mark.parametrize("omit", [True, False])
+def test_actor_update_and_audit_get_the_model_lock_only_when_checkpoints_omit_frozen(tmp_path, omit):
+    import socket
+
+    execute, profile, work, run = m4h_work(tmp_path)
+    if not omit:
+        del profile["actor_checkpoint_omit_frozen"]
+    rows = m4h_rows(socket.gethostname())
+    lock = "/experiment/" + profile["model"]["lock"]
+    for action in ("actor-score", "actor-update", "actor-audit"):
+        parts = execute.phase_parts(work, run, rows, "img", profile, action, run / "M4H/a", "actor", port=1)
+        for command in [parts[0]["command"], remote_argv(parts[1]["command"])]:
+            flagged = "--model-lock" in command
+            assert flagged == (omit and action != "actor-score")
+            if flagged:
+                assert command[command.index("--model-lock") + 1] == lock
+    rollout = execute.phase_parts(work, run, rows, "img", profile, "rollout-score", run / "M4H/r", "rollout")
+    assert "--model-lock" not in rollout[0]["command"]
+    assert "--model-lock" not in remote_argv(rollout[1]["command"])
+    with pytest.raises(ValueError, match="boolean"):
+        execute.omits_frozen(dict(actor_checkpoint_omit_frozen="yes"))
 
 
 def test_m4h_rollout_runs_one_engine_per_node_with_its_own_output(tmp_path):

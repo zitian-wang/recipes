@@ -109,6 +109,11 @@ def m4_half_profile():
         # gradient accumulation order (verl verl/experimental/rl_kernel/pipeline_schedule.py). Top-level,
         # not under "actor": the actor dict is part of the phase checkpoint provenance.
         actor_one_microbatch_in_flight=True,
+        # Most of each rank file is the frozen FP4 routed experts and FP8 projections, which equal the original
+        # checkpoint.
+        # Phase checkpoints leave them out; restores load them from the original checkpoint and check every
+        # original tensor against the lock (execute.py omits_frozen, verl phase_checkpoint.py OMIT_FROZEN).
+        actor_checkpoint_omit_frozen=True,
     )
 
 

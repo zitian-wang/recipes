@@ -392,6 +392,15 @@ def model_lock(work, profile):
     return work / path, "/experiment/" + path
 
 
+def omits_frozen(profile):
+    """Actor phase checkpoints leave the frozen original quantized tensors out; restores load them from
+    the original checkpoint and check them against its lock (verl phase_checkpoint.py OMIT_FROZEN)."""
+    value = profile.get("actor_checkpoint_omit_frozen", False)
+    if type(value) is not bool:
+        raise ValueError("actor_checkpoint_omit_frozen must be a boolean")
+    return value
+
+
 def snapshot_sha256(work, profile):
     return json.loads(model_lock(work, profile)[0].read_text())["safetensors_sha256"]
 
@@ -483,6 +492,8 @@ def phase_parts(
         ]:
             if value is not None:
                 command += [flag, mapped(work, value)]
+        if action in ("actor-update", "actor-audit") and omits_frozen(profile):
+            command += ["--model-lock", model_lock(work, profile)[1]]
         if role == "rollout" and engine_count(profile) > 1:
             command += ["--engine-index", str(index)]
         node = node_of(rows[0])
@@ -1212,6 +1223,8 @@ def training(
         "--output",
         "/outputs/update-verification.json",
     ]
+    if omits_frozen(profile):
+        command += ["--model-lock", model_lock(work, profile)[1]]
     cid = subprocess.check_output(command, text=True).strip()
     with (group / "update-verifier.log").open("w") as log:
         verified = subprocess.run(["docker", "start", "-a", cid], stdout=log, stderr=subprocess.STDOUT)
