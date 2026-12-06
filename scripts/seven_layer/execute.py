@@ -90,6 +90,9 @@ def docker(node, *args):
 def node_python(node_name, action, payload):
     """ssh command that runs node_entry(action, payload) on another node."""
     argv = ["python3", "-c", REMOTE_ENTRY, str(HERE), action, json.dumps(payload)]
+    # The opt-in shared-cluster guard (resource_policy.RECORD_EXTERNAL) must hold on every node.
+    if os.environ.get("RLK_RECORD_EXTERNAL_GPU_ACTIVITY") == "1":
+        argv = ["env", "RLK_RECORD_EXTERNAL_GPU_ACTIVITY=1", *argv]
     return ["ssh", *SSH_OPTIONS, "--", node_name, shlex.join(argv)]
 
 

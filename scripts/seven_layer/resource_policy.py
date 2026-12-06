@@ -48,6 +48,11 @@ def mapping_rows(mapping):
     return result
 
 
+# Shared cluster (opt-in): other users' processes and activity on the run's GPUs are recorded in the receipt
+# instead of stopping the run. Default stays strict.
+RECORD_EXTERNAL = __import__("os").environ.get("RLK_RECORD_EXTERNAL_GPU_ACTIVITY") == "1"
+
+
 def evaluate(sample, policy=None, *, own_container=None, identity_loader=identity):
     selected = sample["selected_physical_gpus"]
     rows = mapping_rows(sample["pid_gpu_mapping"])
@@ -62,6 +67,8 @@ def evaluate(sample, policy=None, *, own_container=None, identity_loader=identit
             continue
         allowed = exceptions.get(pid)
         if not allowed:
+            if not RECORD_EXTERNAL:
+                raise ResourceConflict(f"unapproved external PID {pid} on selected physical GPUs {devices}")
             external.append(dict(pid=pid, physical_gpus=devices, uid=actual.get("uid"), command=actual.get("command")))
             continue
         expected = allowed["identity"]
@@ -91,6 +98,8 @@ def evaluate(sample, policy=None, *, own_container=None, identity_loader=identit
         else:
             cap = (policy or {}).get("idle_vram_limit_bytes", 1024**3)
             if used >= cap or int(card["GPU use (%)"]) != 0:
+                if not RECORD_EXTERNAL:
+                    raise ResourceConflict(f"physical GPU{gpu} has active compute or exceeds idle memory cap")
                 external.append(dict(physical_gpu=gpu, vram_used=used, gpu_use_percent=int(card["GPU use (%)"])))
             if total - used < budget.get("planned_peak_bytes_per_gpu", 0) + budget.get("reserve_bytes", 0):
                 raise ResourceConflict(f"physical GPU{gpu} cannot meet the declared peak memory budget")
