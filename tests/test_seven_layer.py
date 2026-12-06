@@ -1136,7 +1136,7 @@ M4_CONFIG = Path(__file__).resolve().parents[1] / (
 def test_m4_half_profile_halves_m4_1_and_stays_out_of_n1_n5():
     matrix = load("matrix")
     assert [p["id"] for p in matrix.profiles()] == ["N1", "N2", "N3", "N4", "N5"]
-    [p] = matrix.multi_node_profiles()
+    p = matrix.multi_node_profiles()[0]
     m4 = json.loads(M4_CONFIG.read_text())
     assert p["id"] == "M4H" and p["nodes"] == 2 and p["gpus_per_node"] == 8
     assert p["model"]["directory"] == "/models/DeepSeek-V4-Flash" and p["model"]["mtp"] is False
@@ -1218,6 +1218,32 @@ def test_m4_half_geometry_holds_for_the_mounted_original_config():
     cfg = json.loads(config.read_text())
     matrix.check_layers(p, cfg)
     matrix.geometry(p, cfg, tensor_parallel=[1, 8])
+
+
+M4_2_CONFIG = M4_CONFIG.with_name("m4-2.json")
+
+
+def test_m4_2_half_profile_is_m4h_with_the_m4_2_rollout():
+    matrix = load("matrix")
+    assert [p["id"] for p in matrix.multi_node_profiles()] == ["M4H", "M4-2H"]
+    m4h, p = matrix.multi_node_profiles()
+    m4_2 = json.loads(M4_2_CONFIG.read_text())
+    changed = {"id", "rollout", "physical_gpu_selection", "rollout_engine_rank_map"}
+    assert {k: v for k, v in p.items() if k not in changed} == {k: v for k, v in m4h.items() if k not in changed}
+    r = p["rollout"]
+    assert (r["tp"], r["pp"], r["ep"], r["cp"]) == tuple(m4_2["rollout"][k] for k in ("tp", "pp", "ep", "cp"))
+    assert (r["gpus"], r["instances"], r["gpu_memory_utilization"]) == (4, 4, 0.50)
+    # The first four M4-2 engines are the ones on nodes 0 and 1.
+    assert p["rollout_engine_rank_map"] == m4_2["rollout"]["engine_rank_map"][:4]
+    assert p["peak_physical_gpus"] == 16
+    planned = [r for r in matrix.planned_ranks(p) if r["role"] == "rollout"]
+    assert [[[r["node"], r["physical_gpu"]] for r in planned if r["engine_index"] == e] for e in range(4)] == (
+        p["rollout_engine_rank_map"]
+    )
+    assert "gpu_memory_utilization" not in m4h["rollout"]
+    config = Path(p["model"]["directory"]) / "config.json"
+    if config.is_file():
+        matrix.geometry(p, json.loads(config.read_text()), tensor_parallel=[1, 4])
 
 
 # ---- in-place lock of an indexed checkpoint ----
@@ -1441,6 +1467,71 @@ def test_m4h_rollout_runs_one_engine_per_node_with_its_own_output(tmp_path):
         assert "torch.distributed.run" not in command
         assert not {e for e in env_of(command) if e.startswith(("NCCL_", "RLK_DSV4_PP_SPLIT"))}
         assert {r["node"] for r in parts[k]["rows"]} == {rows[8 * k]["node"]}
+
+
+def m42h_work(tmp_path):
+    execute, _, work, run = m4h_work(tmp_path)
+    return execute, load("matrix").m4_2_half_profile(), work, run
+
+
+def test_m42h_rollout_runs_two_four_gpu_engines_per_node(tmp_path):
+    import socket
+
+    execute, profile, work, run = m42h_work(tmp_path)
+    rows = m4h_rows(socket.gethostname())
+    out = run / "M4-2H" / "fixed-rollout"
+    parts = execute.phase_parts(
+        work, run, rows, "img", profile, "rollout-score", out, "rollout", policy=run / "M4-2H/policy-v0.pt"
+    )
+    assert [p["out"] for p in parts] == [out / f"engine-{e}" for e in range(4)]
+    assert [p["node"]["local"] for p in parts] == [True, True, False, False]
+    commands = [p["command"] if p["node"]["local"] else remote_argv(p["command"]) for p in parts]
+    for e, (part, command) in enumerate(zip(parts, commands)):
+        node, gpus = divmod(e, 2)[0], [4 * (e % 2) + i for i in range(4)]
+        assert [(r["node"], r["physical_gpu"]) for r in part["rows"]] == [(rows[8 * node]["node"], g) for g in gpus]
+        assert command[-2:] == ["--engine-index", str(e)]
+        assert command[command.index("--profile") + 1] == "/experiment/profiles/M4-2H.json"
+        assert f"type=bind,source={out / f'engine-{e}'},target=/outputs" in command
+        assert f"type=bind,source={out / f'engine-{e}' / 'ray-runtime'},target=/tmp/rv4" in command
+        assert {
+            "HIP_VISIBLE_DEVICES=0,1,2,3",
+            "CUDA_VISIBLE_DEVICES=0,1,2,3",
+            "RLK_ALLOWED_KFD_GPU_IDS=" + ",".join(str(1000 + 10 * node + g) for g in gpus),
+            f"TRITON_CACHE_DIR=/experiment/cache-N/{rows[8 * node]['node']}/triton",
+        } <= env_of(command)
+        assert [a for a in command if a.startswith("--device=/dev/dri")] == [
+            f"--device=/dev/dri/renderD{128 + 8 * g}" for g in gpus
+        ]
+        assert "torch.distributed.run" not in command
+
+
+def test_m42h_actor_commands_are_the_m4h_ones(tmp_path):
+    import socket
+
+    execute, m42h, work, run = m42h_work(tmp_path)
+    m4h = load("matrix").m4_half_profile()
+    rows = m4h_rows(socket.gethostname())
+    for action in ("actor-score", "actor-update"):
+        a = execute.phase_parts(work, run, rows, "img", m4h, action, run / "a", "actor", port=1)
+        b = execute.phase_parts(work, run, rows, "img", m42h, action, run / "a", "actor", port=1)
+        same = [p["command"] for p in a]
+        assert [[x.replace("M4-2H.json", "M4H.json") for x in p["command"]] for p in b] == same
+
+
+def test_m42h_rollout_refuses_other_gpu_placements(tmp_path):
+    import socket
+
+    execute, profile, work, run = m42h_work(tmp_path)
+    rows = m4h_rows(socket.gethostname())
+    out = run / "r"
+    # --gpus 4 5 6 7 0 1 2 3 would put engine 0 on GPUs 4-7.
+    swapped = [rows[k * 8 + g] for k in range(2) for g in [4, 5, 6, 7, 0, 1, 2, 3]]
+    with pytest.raises(ValueError, match="rollout_engine_rank_map"):
+        execute.phase_parts(work, run, swapped, "img", profile, "rollout-score", out, "rollout")
+    with pytest.raises(ValueError, match="exactly 2 rollout engines"):
+        execute.phase_parts(work, run, rows[:4] + rows[8:20], "img", profile, "rollout-score", out, "rollout")
+    with pytest.raises(ValueError, match="spread evenly"):
+        execute.engines_per_node(dict(profile, rollout=dict(profile["rollout"], instances=3)))
 
 
 def test_remote_docker_command_round_trips_through_ssh_quoting():

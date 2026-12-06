@@ -6,7 +6,8 @@ runs committed image code; one phase exits before another uses physical GPUs.
 
 A multi-node profile (matrix.multi_node_profiles(), e.g. M4H) runs alone, driven from its first node:
 one actor container per node joined by a static torch.distributed rendezvous, one rollout container per
-engine on its own node at the same time, and the engines' generations merged for the later phases.
+engine (engines_per_node of them on each node) all at the same time, and the engines' generations merged
+for the later phases.
 """
 
 import argparse
@@ -69,6 +70,42 @@ def node_count(profile):
 
 def engine_count(profile):
     return profile["rollout"].get("instances", 1)
+
+
+def engines_per_node(profile):
+    """Rollout engines on each node: the profile's instances spread evenly over its nodes (M4H 1, M4-2H 2)."""
+    engines, nodes = engine_count(profile), node_count(profile)
+    if engines % nodes:
+        raise ValueError(f"{profile['id']}: {engines} rollout engines do not spread evenly over {nodes} nodes")
+    return engines // nodes
+
+
+def engine_rows(profile, active):
+    """Allocation rows of each rollout engine: engine e runs on rows [e*tp, (e+1)*tp).
+
+    verl phase_acceptance.py checks engine e against the same rows. Rows are node-major, so when every
+    node's rows are exactly its engines' GPUs, engine e runs on node e // engines_per_node: M4H engine k
+    on all 8 GPUs of node k, M4-2H engines 2k and 2k+1 on GPUs 0-3 and 4-7 of node k. A profile's
+    rollout_engine_rank_map ([node, local GPU] per TP rank) must match the rows exactly.
+    """
+    engines, tp = engine_count(profile), profile["rollout"]["gpus"]
+    groups = [active[e * tp : (e + 1) * tp] for e in range(engines)]
+    if node_count(profile) == 1:
+        return groups
+    per_node = engines_per_node(profile)
+    hosts = list(dict.fromkeys(r["node"] for r in active))
+    if len(hosts) != node_count(profile) or any(
+        sum(r["node"] == host for r in active) != per_node * tp for host in hosts
+    ):
+        raise ValueError(f"each node must hold exactly {per_node} rollout engines of {tp} GPUs")
+    for e, rows in enumerate(groups):
+        if {r["node"] for r in rows} != {hosts[e // per_node]}:
+            raise ValueError(f"rollout engine {e} is not on node {e // per_node}")
+    planned = profile.get("rollout_engine_rank_map")
+    actual = [[[hosts.index(r["node"]), r["physical_gpu"]] for r in rows] for rows in groups]
+    if planned is not None and actual != planned:
+        raise ValueError(f"rollout engine GPUs {actual} differ from rollout_engine_rank_map {planned}")
+    return groups
 
 
 def node_of(row):
@@ -252,7 +289,9 @@ def container_base(work, run, active, image, out, *, gpu=True, extra_env=(), mod
     ray_logs.mkdir(parents=True, exist_ok=True)
     # Compile caches live in the shared work dir. Containers on different hosts writing the same
     # Triton cache at once can hit NFS "Stale file handle", so a multi-node row gets
-    # its own cache per host; single-node commands are unchanged.
+    # its own cache per host; single-node commands are unchanged. Two engines on one host share that
+    # host's cache like the ranks of one container do: Triton writes each entry into a uuid temp dir
+    # and os.replace()s it (triton/runtime/cache.py FileCacheManager.put).
     cache = "/experiment/cache-N"
     if active and "node" in active[0]:
         cache += "/" + active[0]["node"]
@@ -424,17 +463,21 @@ def phase_parts(
 
     Actor: one container per node; node k runs torch.distributed.run with node_rank k over its rows
     (rows are node-major, PP outermost, so node k holds stage k). Rollout: one container per engine
-    on the rows [e*tp, (e+1)*tp) that phase_acceptance.py checks engine e against, each writing to
-    its own out/engine-e. A single-node profile gives the one unchanged container.
+    on its engine_rows(), each writing to its own out/engine-e and seeing only its own GPUs. Engines
+    that share a node get their vLLM, torch.distributed and Ray GCS/worker ports from the kernel (bind
+    to port 0); Ray's fixed dashboard-agent HTTP port 52365 can clash, which the Ray 2.60 agent logs and
+    survives (ray/dashboard/agent.py). Each engine's Ray temp dir is under its own out/engine-e/ray-runtime.
+    A single-node profile gives the one unchanged container.
     """
     if role == "actor":
         nodes = node_count(profile)
         per = len(active) // nodes
         groups = [(active[k * per : (k + 1) * per], out, "" if nodes == 1 else f"-node-{k}", k) for k in range(nodes)]
     else:
-        engines, tp = engine_count(profile), profile["rollout"]["gpus"]
+        engines = engine_count(profile)
         groups = [
-            (active[e * tp : (e + 1) * tp], out if engines == 1 else out / f"engine-{e}", "", e) for e in range(engines)
+            (rows, out if engines == 1 else out / f"engine-{e}", "", e)
+            for e, rows in enumerate(engine_rows(profile, active))
         ]
     own_model = profile["model"]["directory"] if "model" in profile else None
     parts = []

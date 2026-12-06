@@ -117,13 +117,45 @@ def m4_half_profile():
     )
 
 
+def m4_2_half_profile():
+    """M4H with the M4-2 rollout (models/deepseek-v4/rocm/full-43l-no-dp/topology-matrix/configs/m4-2.json).
+
+    Only the rollout differs from M4H: TP4/PP1/EP1 (m4-2.json lines 242-246) and two independent full-model
+    engines per node on local GPUs 0-3 and 4-7 (full-43l-no-dp README line 21; engine_rank_map from line 305,
+    whose first four engines sit on nodes 0 and 1). Halved like M4H: 4 engines on 2 nodes instead of 8 on 4.
+    """
+    base = m4_half_profile()
+    tp, per_node, nodes = 4, 2, base["nodes"]
+    # vLLM's share of each GPU (verl phase_runtime.py uses 0.30 when a profile does not set it). vLLM
+    # gives the KV cache utilization x GPU memory minus the memory consumed by weights and runtime minus
+    # the peak activation. At TP4 each GPU holds twice the weights it holds at TP8, so 0.30 can leave
+    # little or no room for the KV cache on 43 layers; 0.50 leaves room for it.
+    rollout = dict(
+        pp=1, tp=tp, ep=1, dp=1, cp=1, gpus=tp, instances=per_node * nodes, gpu_memory_utilization=0.50
+    )
+    return dict(
+        base,
+        id="M4-2H",
+        physical_gpu_selection=(
+            "all 8 GPUs of each node; node k holds actor stage k, "
+            "rollout engine 2k on GPUs 0-3 and 2k+1 on GPUs 4-7"
+        ),
+        rollout=rollout,
+        peak_physical_gpus=max(base["actor"]["gpus"], tp * rollout["instances"]),
+        # [node, local GPU] of each TP rank of each engine, as m4-2.json rollout.engine_rank_map.
+        rollout_engine_rank_map=[
+            [[e // per_node, (e % per_node) * tp + r] for r in range(tp)] for e in range(rollout["instances"])
+        ],
+    )
+
+
 # Resource policy with no shared GPU contexts; health receipts hash this file (qualify.py).
 EXCLUSIVE_POLICY = {"shared_contexts": []}
 
 
 def multi_node_profiles():
     """Profiles that span nodes; kept out of profiles() so N1-N5 outputs and reports stay unchanged."""
-    return [m4_half_profile()]
+    return [m4_half_profile(), m4_2_half_profile()]
 
 
 def all_profiles():
