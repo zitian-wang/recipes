@@ -65,7 +65,7 @@ def summarize(root):
                 actor_tp=1,
                 actor_ep=p["actor"]["ep"],
                 dense_dp=p["actor"]["dp"],
-                expert_dp=1,
+                expert_dp=p["actor"]["expert_dp"],
                 rollout_tp=p["rollout"]["tp"],
                 status=summary.get(name, {}).get("status", "NOT_RUN"),
                 fixed_weight_status=summary.get(name, {}).get("fixed_weight", "NOT_RUN"),

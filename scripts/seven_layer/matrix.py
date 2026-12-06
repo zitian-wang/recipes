@@ -117,13 +117,27 @@ def m4_half_profile():
     )
 
 
+def m4_3_half_profile():
+    """Two-node half of M4-3 (models/deepseek-v4/rocm/full-43l-no-dp/topology-matrix/configs/m4-3.json).
+
+    M4-3 is M4-1 with actor EP4 instead of EP8: dense DP8, expert DP2, two expert replicas per stage
+    (m4-3.json actor lines 34-41; full-43l-no-dp/README.md lines 15 and 21-25). Everything else is M4H, halved
+    from M4-1 the same way. Megatron's default order tp-cp-ep-dp-pp makes dense DP ranks 0-3 and 4-7
+    of a stage the two EP groups and (d, d + 4) the expert DP pairs.
+    """
+    m4h = m4_half_profile()
+    ep = 4
+    actor = dict(m4h["actor"], ep=ep, expert_dp=m4h["actor"]["gpus"] // (m4h["actor"]["pp"] * ep))
+    return dict(m4h, id="M4-3H", actor=actor)
+
+
 # Resource policy with no shared GPU contexts; health receipts hash this file (qualify.py).
 EXCLUSIVE_POLICY = {"shared_contexts": []}
 
 
 def multi_node_profiles():
     """Profiles that span nodes; kept out of profiles() so N1-N5 outputs and reports stay unchanged."""
-    return [m4_half_profile()]
+    return [m4_half_profile(), m4_3_half_profile()]
 
 
 def all_profiles():
@@ -165,13 +179,17 @@ def check_layers(p, cfg):
 
 
 def planned_ranks(p):
-    """Planned (not observed) rank rows of a multi-node profile; node-major, PP outermost."""
+    """Planned (not observed) rank rows of a multi-node profile; node-major, PP outermost.
+
+    Megatron default order tp-cp-ep-dp-pp (TP1): within a stage, dense DP rank d has EP rank d % EP
+    and expert DP rank d // EP.
+    """
     per_node, planned = p["gpus_per_node"], []
     actor = p["actor"]
     for rank in range(actor["gpus"]):
         pp, dp = divmod(rank, actor["dp"])
         experts = 256 // actor["ep"]
-        ep = dp if actor["ep"] > 1 else 0
+        expert_dp, ep = divmod(dp, actor["ep"])
         planned.append(
             dict(
                 group=p["id"],
@@ -183,6 +201,7 @@ def planned_ranks(p):
                 pp_rank=pp,
                 tp_rank=0,
                 ep_rank=ep,
+                expert_dp_rank=expert_dp,
                 layers=p["actor_pp_layers"][pp],
                 experts=list(range(ep * experts, (ep + 1) * experts)),
             )

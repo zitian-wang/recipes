@@ -1136,7 +1136,8 @@ M4_CONFIG = Path(__file__).resolve().parents[1] / (
 def test_m4_half_profile_halves_m4_1_and_stays_out_of_n1_n5():
     matrix = load("matrix")
     assert [p["id"] for p in matrix.profiles()] == ["N1", "N2", "N3", "N4", "N5"]
-    [p] = matrix.multi_node_profiles()
+    assert [q["id"] for q in matrix.multi_node_profiles()] == ["M4H", "M4-3H"]
+    p = matrix.m4_half_profile()
     m4 = json.loads(M4_CONFIG.read_text())
     assert p["id"] == "M4H" and p["nodes"] == 2 and p["gpus_per_node"] == 8
     assert p["model"]["directory"] == "/models/DeepSeek-V4-Flash" and p["model"]["mtp"] is False
@@ -1164,6 +1165,36 @@ def test_m4_half_profile_halves_m4_1_and_stays_out_of_n1_n5():
     # Only M4H leaves the frozen original tensors out of its phase checkpoints; N1-N5 save them.
     assert p["actor_checkpoint_omit_frozen"] is True and "actor_checkpoint_omit_frozen" not in p["actor"]
     assert all("actor_checkpoint_omit_frozen" not in q for q in matrix.profiles())
+
+
+def test_m4_3_half_profile_is_m4h_with_actor_ep4_expert_dp2():
+    matrix = load("matrix")
+    m4h, p = matrix.m4_half_profile(), matrix.m4_3_half_profile()
+    m4_3 = json.loads((M4_CONFIG.parent / "m4-3.json").read_text())
+    a = p["actor"]
+    assert p["id"] == "M4-3H"
+    assert (a["tp"], a["ep"], a["etp"], a["cp"], a["dp"], a["expert_dp"]) == tuple(
+        m4_3["actor"][k] for k in ("tp", "ep", "etp", "cp", "dense_dp", "expert_dp")
+    )
+    # Only the id and the actor EP / expert DP differ from M4H.
+    assert {k: v for k, v in p.items() if k not in ("id", "actor")} == {
+        k: v for k, v in m4h.items() if k not in ("id", "actor")
+    }
+    assert dict(a, ep=8, expert_dp=1) == m4h["actor"]
+
+
+def test_m4_3_half_planned_ranks_follow_megatron_ep_inner_order():
+    matrix = load("matrix")
+    planned = matrix.planned_ranks(matrix.m4_3_half_profile())
+    actor = [r for r in planned if r["role"] == "actor"]
+    # Megatron order tp-cp-ep-dp-pp: per stage, dense DP ranks 0-3 and 4-7 are the EP4 groups.
+    assert [r["ep_rank"] for r in actor] == [d % 4 for d in range(8)] * 2
+    assert [r["expert_dp_rank"] for r in actor] == [d // 4 for d in range(8)] * 2
+    assert [r["experts"][0] for r in actor[:8]] == [64 * (d % 4) for d in range(8)]
+    assert {len(r["experts"]) for r in actor} == {64}
+    # M4H keeps EP rank = dense DP rank and one expert replica.
+    m4h = [r for r in matrix.planned_ranks(matrix.m4_half_profile()) if r["role"] == "actor"]
+    assert [(r["ep_rank"], r["expert_dp_rank"]) for r in m4h] == [(d, 0) for d in range(8)] * 2
 
 
 def m4_config(layers=43):
@@ -1812,6 +1843,18 @@ def test_summary_lists_a_multi_node_group_only_when_the_run_has_it(tmp_path):
         groups[name] = (tmp_path / name / "metrics-fixed.csv").read_text().splitlines()
     assert [line.split(",")[0] for line in groups["n"][1:]] == ["N1", "N2", "N3", "N4", "N5"]
     assert [line.split(",")[0] for line in groups["m"][1:]] == ["N1", "N2", "N3", "N4", "N5", "M4H"]
+
+
+def test_report_rows_carry_the_profile_expert_dp(tmp_path):
+    import csv
+
+    report = load("matrix_report")
+    dump(tmp_path / "summary.json", {"M4H": dict(status="RUNNING"), "M4-3H": dict(status="RUNNING")})
+    report.summarize(tmp_path)
+    with (tmp_path / "metrics-dapo.csv").open() as f:
+        rows = {r["group"]: (r["actor_ep"], r["dense_dp"], r["expert_dp"]) for r in csv.DictReader(f)}
+    assert rows["N5"] == ("4", "4", "1") and rows["M4H"] == ("8", "8", "1")
+    assert rows["M4-3H"] == ("4", "8", "2")
 
 
 def test_source_override_mounts_a_clean_checkout_and_is_recorded(tmp_path):
