@@ -1120,6 +1120,26 @@ def resume_plan(prior_group):
     return count, policy, checkpoint, receipts
 
 
+def first_generation(work, run, rows, image, profile, initial_policy, dataset):
+    """Weight-version-0 generation only: the first launch of training(), without the update."""
+    group = run / profile["id"] / dataset
+    group.mkdir(parents=True)
+    generation = launch(
+        work,
+        run,
+        rows,
+        image,
+        profile,
+        "rollout-generate",
+        group / "v0-generate",
+        version=0,
+        policy=initial_policy,
+        batch=work / f"data/requests-N/{dataset}-step1.json",
+        timeout_seconds=PHASE_TIMEOUT_SECONDS[dataset],
+    )
+    return dict(generation=generation)
+
+
 def training(
     work, run, rows, image, profile, initial_policy, dataset,
     *, start_version=0, initial_checkpoint=None, prior_receipts=None,
@@ -1464,6 +1484,7 @@ def check_node_images(hosts, images, runtimes, inspect):
 def run(
     work, image, gpus, groups, runtime_lock, shared_policy, health_receipt, fixed_actor=None,
     *, target_only=False, correctness_run=None, resume_target=None, target_dataset="dapo", nodes=None,
+    first_generation_only=False,
 ):  # fmt: skip
     """image, runtime_lock, health_receipt: one each; for a multi-node group, lists in `nodes` order."""
     targets = {p["id"]: p for p in all_profiles()}
@@ -1693,6 +1714,11 @@ def run(
                             start_version=count, initial_checkpoint=r_checkpoint, prior_receipts=r_receipts
                         )
                         write(run_root / "summary.json", summary)
+                if first_generation_only:
+                    first_generation(work, run_root, rows, image, profile, policies[name], target_dataset)
+                    summary[name].update(status="FIRST_GENERATION_ONLY", target_dataset=target_dataset)
+                    write(run_root / "summary.json", summary)
+                    continue
                 target = training(
                     work, run_root, rows, image, profile,
                     r_policy if resume else policies[name], target_dataset, **resume,
@@ -1778,6 +1804,11 @@ def main():
         type=Path,
         help="earlier target-only run root to continue DAPO from (needs --target-only)",
     )
+    ap.add_argument(
+        "--first-generation-only",
+        action="store_true",
+        help="stop after the weight-version-0 generation of the target dataset (no update, no verification)",
+    )
     args = ap.parse_args()
     if args.target_only and not args.correctness_run:
         ap.error("--target-only requires --correctness-run")
@@ -1802,6 +1833,7 @@ def main():
         resume_target=args.resume_target,
         target_dataset=args.target_dataset,
         nodes=args.nodes,
+        first_generation_only=args.first_generation_only,
     )
 
 
