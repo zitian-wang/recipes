@@ -8,6 +8,12 @@ from pathlib import Path
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def site_settings(monkeypatch):
+    monkeypatch.setenv("DSV4_ORIGINAL_MODEL_DIR", "/models/DeepSeek-V4-Flash")
+    monkeypatch.setenv("DSV4_NODE_INTERFACE", "eth0")
+
+
 def load(name):
     path = Path(__file__).resolve().parents[1] / "scripts/seven_layer" / (name + ".py")
     spec = importlib.util.spec_from_file_location("seven_" + name, path)

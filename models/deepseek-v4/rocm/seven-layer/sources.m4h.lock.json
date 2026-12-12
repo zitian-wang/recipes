@@ -28,7 +28,6 @@
   "patches": {},
   "historical_recipe_patches_applied": false,
   "checkpoint": {
-    "model_directory": "/models/DeepSeek-V4-Flash",
     "lock": "models/DeepSeek-V4-Flash-original/checkpoint.lock.json",
     "safetensors_sha256": "3a567a4812603165d7b94ae68bd8b8b2ba3bd480f71ca860594691ef3fd003a2",
     "original_layers": [
