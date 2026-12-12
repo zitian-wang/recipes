@@ -55,9 +55,17 @@ def resource_policy(root):
 # node is reached as `ssh <alias> sudo -n docker ...` (ssh options as run.py remote()), and its
 # GPU observation and allocation run there by importing this file from the same shared path.
 
-# Cross-node NCCL/Gloo interface and the source of node IPs, as the two-node docker start script
-# sets them (IFNAME=eth0; NODE_IP from `ip -4 -o addr show`; NCCL_/GLOO_SOCKET_IFNAME=$IFNAME).
-NODE_INTERFACE = "eth0"
+def node_interface():
+    """Cross-node NCCL/Gloo interface: the network interface that carries each node's IPv4 address.
+
+    It is site-specific, so it comes from DSV4_NODE_INTERFACE and has no default.
+    """
+    name = os.environ.get("DSV4_NODE_INTERFACE")
+    if not name:
+        raise RuntimeError("set DSV4_NODE_INTERFACE to the network interface that carries the node IPv4 address")
+    return name
+
+
 SSH_OPTIONS = ("-o", "BatchMode=yes", "-o", "ConnectTimeout=20")
 REMOTE_ENTRY = "import sys; sys.path.insert(0, sys.argv[1]); import execute; execute.node_entry(sys.argv[2], sys.argv[3])"
 HERE = Path(__file__).resolve().parent
@@ -100,11 +108,12 @@ def interface_ipv4(text):
     """IPv4 address from `ip -4 -o addr show <interface>` output (fields: index, name, inet, addr/prefix)."""
     addresses = [line.split()[3].split("/")[0] for line in text.splitlines() if " inet " in line]
     if len(addresses) != 1:
-        raise RuntimeError(f"expected one IPv4 address on {NODE_INTERFACE}, found {addresses}")
+        raise RuntimeError(f"expected one IPv4 address on the node interface, found {addresses}")
     return addresses[0]
 
 
-def identify_here(interface=NODE_INTERFACE):
+def identify_here(interface=None):
+    interface = interface or node_interface()
     shown = subprocess.check_output(["ip", "-4", "-o", "addr", "show", interface], text=True)
     return dict(hostname=socket.gethostname(), ip=interface_ipv4(shown))
 
@@ -161,7 +170,7 @@ def identify_nodes(aliases):
     """Hostname and interface IP of each node, probed on the node itself; the first must be this host."""
     nodes = []
     for alias in aliases:
-        found = node_call(dict(name=alias, local=False), "identify", interface=NODE_INTERFACE)
+        found = node_call(dict(name=alias, local=False), "identify", interface=node_interface())
         nodes.append(dict(name=alias, local=found["hostname"] == socket.gethostname(), **found))
     if len({n["hostname"] for n in nodes}) != len(nodes):
         raise ValueError("node aliases must name distinct hosts")
@@ -448,7 +457,7 @@ def phase_parts(
         if role == "actor":
             extra_env = ACTOR_ALLOCATOR_ENV
             if node_count(profile) > 1:
-                extra_env += (f"NCCL_SOCKET_IFNAME={NODE_INTERFACE}", f"GLOO_SOCKET_IFNAME={NODE_INTERFACE}")
+                extra_env += (f"NCCL_SOCKET_IFNAME={node_interface()}", f"GLOO_SOCKET_IFNAME={node_interface()}")
             if own_model:
                 extra_env += ("RLK_DSV4_PP_SPLIT=" + pp_split(profile),)
         command = container_base(work, run, rows, image, part_out, extra_env=extra_env, model_dir=own_model)
