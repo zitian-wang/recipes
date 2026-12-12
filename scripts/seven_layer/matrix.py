@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 
@@ -56,7 +57,15 @@ def profiles():
 
 
 # The original 43-layer release, read in place (46 shards + model.safetensors.index.json).
-ORIGINAL_MODEL_DIR = "/models/DeepSeek-V4-Flash"
+# Its location is site-specific, so it comes from DSV4_ORIGINAL_MODEL_DIR and has no default.
+def original_model_dir():
+    path = os.environ.get("DSV4_ORIGINAL_MODEL_DIR")
+    if not path:
+        raise RuntimeError("set DSV4_ORIGINAL_MODEL_DIR to the directory of the original DeepSeek-V4-Flash checkpoint")
+    return path
+
+
+
 # Written by lock_checkpoint.py under the work dir; the model directory itself is read-only.
 ORIGINAL_MODEL_LOCK = "models/DeepSeek-V4-Flash-original/checkpoint.lock.json"
 
@@ -77,7 +86,7 @@ def m4_half_profile():
         status="experimental",
         nodes=2,
         gpus_per_node=8,
-        model=dict(directory=ORIGINAL_MODEL_DIR, lock=ORIGINAL_MODEL_LOCK, mtp=False),
+        model=dict(directory=original_model_dir(), lock=ORIGINAL_MODEL_LOCK, mtp=False),
         original_layers=layers,
         physical_gpu_selection="all 8 GPUs of each node; node k holds actor stage k and rollout engine k",
         actor=dict(
